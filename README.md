@@ -1,8 +1,8 @@
 # OpenShell Service Bridge
 
-OpenShell Service Bridge gives each tenant one HTTPS hostname for all services published with `openshell service expose`. It uses OpenShell's service hostname label as the first URL path segment. You can add a service without adding a public DNS record or issuing a new public certificate.
+By default, OpenShell Service Bridge gives each tenant one HTTPS hostname for all services published with `openshell service expose`. It uses OpenShell's service hostname label as the first URL path segment. You can add a service without adding a public DNS record or issuing a new public certificate.
 
-The bridge targets **OpenShell v0.1.11** on Kubernetes. Choose one upstream per deployment. Both modes use the same image and public path format.
+The bridge targets **OpenShell v0.1.11** on Kubernetes. Choose one upstream per deployment. Both modes use the same image and support path or subdomain addressing.
 
 | `routing.mode` | Application traffic | Discovery on the Gateway |
 |---|---|---|
@@ -41,7 +41,7 @@ Keep the trailing slash on the service prefix. When upgrading from the previous 
 openshell service expose sandbox1 8080 --workspace dev
 ```
 
-Configure the application's external base URL to include its path prefix if it uses absolute links, redirects, cookies, or WebSockets. Applications on the same HTTPS hostname share a browser origin. Use this layout for mutually trusted web applications.
+Configure the application's external base URL to include its path prefix if it uses absolute links, redirects, cookies, or WebSockets. Applications on the same HTTPS host and port share a browser origin. Use this layout for mutually trusted web applications.
 
 ## How routing works
 
@@ -60,12 +60,14 @@ flowchart TB
     S --> A["Sandbox application"]
 ```
 
-Each Pod runs route-sync and Envoy. Route-sync uses the OpenShell Go SDK to discover services in each configured workspace and writes route discovery service (RDS) files. Envoy terminates public HTTPS, strips the path prefix, and sets HTTP `Host` or `:authority` to the service hostname.
+Each Pod runs route-sync and Envoy. Route-sync uses the OpenShell Go SDK to discover services in each configured workspace and writes route discovery service (RDS) files. Envoy terminates public HTTPS, strips the service prefix in path mode, and sets HTTP `Host` or `:authority` to the service hostname.
 
 - **Gateway mode** uses a fixed upstream address and TLS server name. The bridge skips services with domain routing disabled, a missing Gateway URL, or an HTTP/2-only backend.
 - **Supervisor mode** publishes a cluster discovery service (CDS) file with one TLS cluster per installed service. Envoy connects to the discovered Supervisor IP and app port, sends the service hostname as SNI and verifies the certificate against that hostname. The client must use HTTP/2 for HTTP/2 backends and HTTP/1.1 for WebSocket upgrades.
 
 ## Deploy on Kubernetes
+
+**Before installing or upgrading to chart 0.3**, allow your entry point in `networkPolicy.allowedFrom`. The default policy grants no inbound Pod traffic. On a cluster enforcing NetworkPolicy, installing with an empty list can leave the Deployment Ready while clients cannot reach it. Review [access control](#access-control) and [rollout capacity](#replicas-and-rollouts) before switching traffic.
 
 ### 1. Configure the OpenShell upstream
 
@@ -113,10 +115,18 @@ Provide a discovery certificate, a token, or both. For token-only discovery, set
 
 ### 3. Install the bridge
 
-Save the example below as `tenant.yaml`. The [Helm chart](charts/openshell-service-bridge/README.md) defaults to a published Docker Hub image. To use a different build, set `image.repository` and `image.tag`. Replace the hostnames, workspaces, and Secret names with your deployment values. The Gateway certificate must cover `gateway.serverName` in its DNS subject alternative names. Both containers use the same Gateway TLS port. The example assumes the Gateway requires a client certificate from Envoy.
+Save the example below as `tenant.yaml`. Use the [Helm chart](charts/openshell-service-bridge/README.md) and image from the same build. The source chart uses the local build tag. Set `image.repository` and `image.tag` if your cluster pulls from another registry. Replace the example peer labels with your access proxy's namespace and Pod labels. Replace the hostnames, workspaces, and Secret names with your deployment values. The Gateway certificate must cover `gateway.serverName` in its DNS subject alternative names. Both containers use the same Gateway TLS port. The example assumes the Gateway requires a client certificate from Envoy.
 
 ```yaml
 replicaCount: 1
+networkPolicy:
+  allowedFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: edge
+      podSelector:
+        matchLabels:
+          app: access-proxy
 publicHost: apps.example.com
 workspaces: [dev, prod]
 tlsSecret: apps-tls
@@ -143,7 +153,7 @@ supervisor:
     mode: watch
 ```
 
-Watch opens one stream per workspace per replica. OpenShell v0.1.11 allows four concurrent streams per principal on each Gateway process. Include overlapping Pods during a rollout in that count. For larger deployments, set `supervisor.discovery.mode: snapshot` and choose a `discovery.interval` shorter than the remaining leases, for example `5s`. A snapshot poll fetches a complete view of one workspace, with up to four requests in flight per Pod.
+The example uses two workspaces. With one replica and one surge Pod, it uses all four available watches during an upgrade. Before scaling, check [replicas and rollouts](#replicas-and-rollouts).
 
 Run these commands from the repository root.
 
@@ -175,9 +185,39 @@ OpenShell checks the publisher's identity when they expose a service. A browser 
 
 If your existing entry point requires visitor certificates, configure `visitorCASecret` and enforce equivalent controls on any other reachable application entry points. The client certificate Envoy presents to the Gateway identifies the proxy. For applications that validate their own bearer tokens, publish the service with `--authorization-mode bearer-passthrough`.
 
+The default ClusterIP limits exposure to cluster networking. Any client that can reach Envoy and pass its TLS checks can request every published route served by that release. Use an authenticated access proxy or application-level authorization for per-user and per-service decisions. Visitor mTLS verifies that the caller has a certificate from the configured CA. It grants no workspace-specific permissions.
+
+Chart 0.3 creates an ingress NetworkPolicy by default. `networkPolicy.allowedFrom` grants TCP 8443 only. `networkPolicy.metricsFrom` independently grants the Pod status port 8081. Put namespace and Pod selectors in the same peer to require both. The CNI must enforce [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/). Policies are additive, so check other policies selecting these Pods. Node-originated traffic, port forwarding and some load balancer paths may behave differently. Verify from an allowed Pod and an unrelated Pod. Disable the chart policy only if equivalent controls are already deployed.
+
+### Browser isolation
+
+Path prefixes share the same [browser origin](https://developer.mozilla.org/en-US/docs/Web/Security/Same-origin_policy). Use path mode only for mutually trusted applications. To separate origins, set `routing.addressing: subdomain` in either upstream mode. For `publicHost: apps.example.com`, configure wildcard DNS and a certificate covering `*.apps.example.com`. Open `https://dev--sandbox1--web.apps.example.com/api` to reach `/api`. Only exact discovered hostnames route. The base host and unknown hosts return 404. Use host-only cookies, restrict CORS and retain CSRF protection. Sibling subdomains can still be same-site. If wildcard DNS is unavailable, use separate releases on distinct hosts for separate workspace trust groups.
+
+## Replicas and rollouts
+
+Each Pod independently discovers all configured workspaces, stores local RDS and CDS in an emptyDir and checks its own Envoy. Kubernetes sends new connections to Ready Pods. There is no shared cache or leader. A publish, withdrawal or failover can produce different answers on two replicas until their views converge. A stale view may last up to `discovery.maxStale` during outages, bounded by individual Supervisor leases. Readiness reflects local configuration, not agreement across replicas.
+
+| Discovery | Capacity planning |
+| --- | --- |
+| Gateway | Polls every workspace on every replica. Multiply replicas by workspaces and pages per poll to estimate RPCs per cycle. |
+| Supervisor Watch | One stream per workspace per Pod. The chart rejects `(replicaCount + rollingUpdate.maxSurge) × workspace count > 4`. The legacy `replicas` value takes precedence when present. |
+| Supervisor Snapshot | Polls one complete view per workspace. Each Pod uses at most `max(1, floor(4 / (replicas + maxSurge)))` concurrent RPCs. Set `discovery.interval` below the remaining lease time, for example `5s`. |
+
+[OpenShell v0.1.11 discovery limits](https://github.com/ai-openshell/openshell/blob/v0.1.11/docs/how-it-works/gateways/configuration.mdx#L2462-L2482) apply per Gateway process. Watch limits are 4 per principal, 16 per workspace and 32 total. Snapshot RPC limits are 4 per principal, 8 per workspace and 16 total. The chart assumes one identity and one Gateway process. It cannot account for other releases, terminating Pods, residual streams, previous rollout settings or manual scaling. Leave headroom. More than four concurrent polling Pods can still encounter throttling. Polls start at a random offset of up to one second. Subsequent poll and retry delays vary from 90% to 100% of their nominal values.
+
+Two replicas watching two workspaces need four streams normally and six during the default rollout. Use Snapshot, or set `rollingUpdate.maxSurge: 0` and `rollingUpdate.maxUnavailable: 1` if you can temporarily lose one replica. The latter can interrupt a single-replica deployment. No automatic discovery or upstream fallback occurs.
+
+Pods prefer different nodes. With two or more replicas the default PodDisruptionBudget keeps one available during voluntary evictions. The Deployment controls rolling upgrades separately. During normal termination an Envoy preStop hook initiates [graceful draining](https://www.envoyproxy.io/docs/envoy/latest/operations/admin#post--drain_listeners) over loopback and waits `drainSeconds` (20 by default). Kubernetes allows an additional five seconds. Existing WebSocket, SSE and HTTP/2 connections cannot migrate to a new Pod. Clients must reconnect after a timeout, node loss or forced termination.
+
+## Troubleshoot missing services
+
+A Gateway route requires domain routing, a valid `gateway_url` and a compatible backend. A skipped service has no route, so an otherwise unmatched request returns 404. Route-sync logs a warning with an example when a new skip reason appears. Check `GET /metrics` on each Gateway-mode Pod at port 8081. The gauge `openshell_service_bridge_skipped_services` reports `http2_only`, `domain_disabled` and `missing_gateway_url` for the last complete lists. Failed pages do not reset it. Counts are per replica, so avoid summing identical views.
+
+For an HTTP/2-only backend select Supervisor mode and use an HTTP/2 client over TLS. Keep HTTP/2 on any intermediate proxy. An HTTP/1.1 request can receive HTTP 505 from the Supervisor. WebSocket upgrades use HTTP/1.1.
+
 ## Route lifecycle
 
-- **Discovery.** Each replica independently watches up to four workspaces or polls 1–64. The default polling interval is 10 seconds, with an 8-second deadline for all pages of a workspace. A complete empty result removes that workspace's routes. The default limit of 4,096 applies to the combined routes and to the records read in a single workspace.
+- **Discovery.** Each replica polls 1–64 workspaces or uses Watch within the rollout budget. The default polling interval is 10 seconds, with an 8-second deadline for all pages of a workspace. A complete empty result removes that workspace's routes. The default limit of 4,096 applies to the combined routes and to the records read in a single workspace.
 - **Supervisor leases.** Each stream starts with a complete view. The bridge reconnects when the bounded watch ends. Each route expires at the earlier of its own `expires_at` or the workspace staleness limit, even with a stalled stream. A renewal alone does not reload Envoy. A new installation gets a new connection pool.
 - **Failures.** A transient failure, interrupted page sequence, or repeated page token preserves the last complete result. Retries back off from 1 to 30 seconds. The bridge withdraws stale routes after `discovery.maxStale` (2 minutes by default). Set it higher than the polling interval plus the request timeout. Access denial, a missing workspace, invalid hostnames, cross-workspace records, or exceeding the route limit withdraws the affected workspace immediately.
 - **Readiness.** Each workspace must first return a complete result or a definitive error. At least one workspace must have a valid result, and Envoy must have loaded the current RDS version and the expected set of active Supervisor clusters. Readiness does not check application health. Envoy's admin listener binds to loopback.
@@ -192,19 +232,19 @@ The [GitHub Actions workflow](.github/workflows/image.yml) runs on every branch 
 
 Every successful push to `main`, including a merged pull request, publishes the multi-platform tag `joe4hu/openshell-service-bridge:dev-<first 12 characters of the commit SHA>` to Docker Hub. Set the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` for publishing. Pull requests and pushes to other branches build the same archives and skip publishing. Manual runs only publish when you select **publish** on `main`.
 
-Download and extract the workflow artifact within seven days. Load the archive for your platform with `docker load -i bridge-amd64.tar` or `docker load -i bridge-arm64.tar`.
+Download and extract the workflow artifact within seven days. It includes a chart package with `appVersion` pinned to the same image tag. For branch builds, preload the image onto the cluster nodes or push it to your own registry and override the repository. Load the archive for your platform with `docker load -i bridge-amd64.tar` or `docker load -i bridge-arm64.tar`.
 
 ### Local builds
 
-Install Go 1.26.12 or later, Helm 3, Make, and Docker with BuildKit. The integration test also needs a local `envoy` executable and free ports 8081, 8443, and 9901.
+Install Go 1.26.12 or later, Helm 3, [yq 4](https://github.com/mikefarah/yq), Bash, Make, and Docker with BuildKit. The integration test also needs a local `envoy` executable and free ports 8081, 8443, and 9901.
 
 ```sh
 make test
 make integration
-make image IMAGE=openshell-service-bridge:0.2.0
+make image
 ```
 
-The integration test uses the Helm bootstrap, a real Envoy process, and mock TLS Gateway and Supervisor listeners on loopback. It exercises pagination, watch reconnects, snapshots, lease expiry, endpoint replacement, TLS, HTTP/1.1, HTTP/2, readiness and route withdrawal.
+The integration test uses the Helm bootstrap, a real Envoy process, and mock TLS Gateway and Supervisor listeners on loopback. It exercises pagination, watch reconnects, snapshots, lease expiry, endpoint replacement, TLS, HTTP/1.1, HTTP/2, host isolation, readiness, draining and route withdrawal.
 
 Run `make binaries` before invoking `docker build` directly. It cross-compiles static Linux binaries for amd64 and arm64. BuildKit selects the binary using `TARGETARCH`. To deploy a local build, push it to a registry the cluster can reach or preload it on the nodes, then set `image.repository` and `image.tag` to match your build.
 

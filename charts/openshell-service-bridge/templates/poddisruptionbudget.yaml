@@ -1,0 +1,13 @@
+{{- if and .Values.podDisruptionBudget.enabled (gt (int (default .Values.replicaCount .Values.replicas)) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "openshell-service-bridge.fullname" . }}
+  labels:
+    {{- include "openshell-service-bridge.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "openshell-service-bridge.selectorLabels" . | nindent 6 }}
+{{- end }}

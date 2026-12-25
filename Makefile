@@ -1,6 +1,6 @@
 CHART := charts/openshell-service-bridge
 
-IMAGE ?= openshell-service-bridge:0.2.0
+IMAGE ?= joe4hu/openshell-service-bridge:0.3.0
 ARCH ?= $(shell go env GOARCH)
 
 .PHONY: test chart-test integration binaries image
@@ -14,6 +14,7 @@ test: chart-test
 
 chart-test:
 	helm lint --strict $(CHART)
+	bash scripts/test-chart.sh $(CHART)
 	helm template test $(CHART) --set image.repository=registry.example.com/bridge,image.tag=canary,replicaCount=2,service.port=9443 > /dev/null
 	helm template test $(CHART) --set image=legacy:dev,replicas=2 | grep -q 'image: "legacy:dev"'
 	helm template test $(CHART) --set visitorCASecret=visitors --set gateway.clientSecret=upstream --set discovery.clientSecret= --set discovery.tokenSecret=discovery-token >/dev/null

@@ -1,5 +1,22 @@
 OpenShell Service Bridge ({{ .Values.routing.mode }} mode)
 
+{{- if and .Values.networkPolicy.enabled (empty .Values.networkPolicy.allowedFrom) }}
+
+WARNING: This release grants no application ingress. Set networkPolicy.allowedFrom to the peers that should reach Envoy.
+{{- end }}
+{{- if not .Values.visitorCASecret }}
+
+Visitor mTLS is off. Enforce access at your entry point or application.
+{{- end }}
+{{- if eq .Values.routing.addressing "path" }}
+
+All application paths share a browser origin. Group only mutually trusted apps.
+{{- end }}
+{{- if eq .Values.routing.mode "gateway" }}
+
+HTTP/2-only services require Supervisor mode. Inspect route-sync logs or /metrics on Pod port 8081 for skipped services.
+{{- end }}
+
 Check the rollout:
   kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "openshell-service-bridge.fullname" . }}
 
@@ -7,7 +24,11 @@ Test the HTTPS listener without changing DNS:
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "openshell-service-bridge.fullname" . }} 18443:{{ .Values.service.port }}
 
 In another terminal, replace SERVICE_LABEL with the first DNS label of a published service:
+{{- if eq .Values.routing.addressing "subdomain" }}
+  curl --resolve SERVICE_LABEL.{{ .Values.publicHost }}:18443:127.0.0.1 https://SERVICE_LABEL.{{ .Values.publicHost }}:18443/
+{{- else }}
   curl --resolve {{ .Values.publicHost }}:18443:127.0.0.1 https://{{ .Values.publicHost }}:18443/SERVICE_LABEL/
+{{- end }}
 {{- if .Values.visitorCASecret }}
 
 Supply --cert and --key for visitor authentication.

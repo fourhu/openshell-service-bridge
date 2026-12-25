@@ -69,13 +69,19 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bridge-bin"
           docker cp -L "$container:/usr/local/bin/envoy" "$RUNNER_TEMP/bridge-bin/envoy"
           PATH="$RUNNER_TEMP/bridge-bin:$PATH" make integration
-      - name: Upload Docker archives
+      - name: Package the chart with the matching image tag
+        run: |
+          helm package charts/openshell-service-bridge --app-version "dev-${GITHUB_SHA::12}" --destination "$RUNNER_TEMP"
+          helm template test "$RUNNER_TEMP"/openshell-service-bridge-*.tgz > "$RUNNER_TEMP/rendered.yaml"
+          grep -F "image: \"$IMAGE:dev-${GITHUB_SHA::12}\"" "$RUNNER_TEMP/rendered.yaml"
+      - name: Upload Docker archives and Helm chart
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: openshell-service-bridge-${{ github.sha }}
           path: |
             ${{ runner.temp }}/bridge-amd64.tar
             ${{ runner.temp }}/bridge-arm64.tar
+            ${{ runner.temp }}/openshell-service-bridge-*.tgz
           if-no-files-found: error
           retention-days: 7
           compression-level: 1

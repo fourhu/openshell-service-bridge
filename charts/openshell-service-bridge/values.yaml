@@ -1,5 +1,18 @@
 replicaCount: 1
 
+# Absolute Pod counts. Watch admission includes maxSurge.
+rollingUpdate:
+  maxSurge: 1
+  maxUnavailable: 0
+
+# Applied to releases with at least two replicas.
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# The Pod grace period includes five extra seconds for hook and process exit.
+drainSeconds: 20
+
 # Both containers use this image. An empty tag selects Chart.appVersion.
 image:
   repository: joe4hu/openshell-service-bridge
@@ -21,12 +34,21 @@ tlsSecret: apps-tls
 # Set to a Secret containing ca.crt to require visitor certificates.
 visitorCASecret: ""
 
+# No application or metrics traffic is allowed by this policy until peers
+# are supplied. Use a CNI that enforces NetworkPolicy.
+networkPolicy:
+  enabled: true
+  allowedFrom: []
+  metricsFrom: []
+
 workspaces:
   - default
 
 # Select one application upstream per release: gateway or supervisor.
 routing:
   mode: gateway
+  # path shares a browser origin. subdomain requires wildcard DNS and TLS.
+  addressing: path
 
 # Both modes use the Gateway for discovery. Only gateway routing uses
 # serviceDomain and clientSecret for application requests.
@@ -78,6 +100,12 @@ routeSync:
 
 envoy:
   resources: {}
+
+# The chart supplies this release's Pod selector automatically.
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
 
 nodeSelector: {}
 tolerations: []

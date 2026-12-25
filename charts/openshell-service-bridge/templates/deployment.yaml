@@ -8,6 +8,11 @@ metadata:
     {{- include "openshell-service-bridge.labels" . | nindent 4 }}
 spec:
   replicas: {{ default .Values.replicaCount .Values.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: {{ .Values.rollingUpdate.maxSurge }}
+      maxUnavailable: {{ .Values.rollingUpdate.maxUnavailable }}
   selector:
     matchLabels:
       {{- include "openshell-service-bridge.selectorLabels" . | nindent 6 }}
@@ -25,6 +30,7 @@ spec:
         {{- end }}
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ add .Values.drainSeconds 5 }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -50,6 +56,12 @@ spec:
             - {{ printf "--server-name=%s" .Values.gateway.serverName | quote }}
             - {{ printf "--public-host=%s" .Values.publicHost | quote }}
             - --routing-mode={{ .Values.routing.mode }}
+            {{- if eq .Values.routing.addressing "subdomain" }}
+            - --subdomains
+            {{- end }}
+            {{- if and $direct (eq .Values.supervisor.discovery.mode "snapshot") }}
+            - --snapshot-concurrency={{ max 1 (div 4 (int (include "openshell-service-bridge.peakPods" .))) }}
+            {{- end }}
             {{- if $direct }}
             - {{ printf "--service-domain=%s" .Values.supervisor.serviceDomain | quote }}
             - --supervisor-discovery={{ .Values.supervisor.discovery.mode }}
@@ -69,6 +81,10 @@ spec:
             {{- if .Values.discovery.tokenSecret }}
             - --token-file=/etc/token/token
             {{- end }}
+          ports:
+            - name: status
+              containerPort: 8081
+              protocol: TCP
           readinessProbe:
             httpGet:
               path: /ready
@@ -111,7 +127,13 @@ spec:
               until test -s /routes/clusters.json; do sleep 1; done
               {{- end }}
               until test -s /routes/routes.json; do sleep 1; done
-              exec /usr/local/bin/envoy --disable-hot-restart -c /etc/bridge/envoy.yaml
+              exec /usr/local/bin/envoy --disable-hot-restart --drain-strategy immediate --drain-time-s {{ .Values.drainSeconds }} -c /etc/bridge/envoy.yaml
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /usr/local/bin/route-sync
+                  - --drain={{ .Values.drainSeconds }}s
           ports:
             - name: https
               containerPort: 8443
@@ -188,6 +210,17 @@ spec:
           secret:
             secretName: {{ .Values.visitorCASecret | quote }}
         {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- range . }}
+        - maxSkew: {{ .maxSkew }}
+          topologyKey: {{ .topologyKey | quote }}
+          whenUnsatisfiable: {{ .whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "openshell-service-bridge.selectorLabels" $ | nindent 14 }}
+        {{- end }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

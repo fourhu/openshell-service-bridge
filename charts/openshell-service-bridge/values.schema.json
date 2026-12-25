@@ -24,17 +24,24 @@
     "envoy",
     "nodeSelector",
     "tolerations",
-    "affinity"
+    "affinity",
+    "rollingUpdate",
+    "podDisruptionBudget",
+    "drainSeconds",
+    "networkPolicy",
+    "topologySpreadConstraints"
   ],
   "properties": {
     "replicaCount": {
       "type": "integer",
-      "minimum": 1
+      "minimum": 1,
+      "maximum": 2147483647
     },
     "replicas": {
       "type": "integer",
       "minimum": 1,
-      "description": "Deprecated. Overrides replicaCount for compatibility with 0.2."
+      "description": "Deprecated. Overrides replicaCount for compatibility with 0.2.",
+      "maximum": 2147483647
     },
     "image": {
       "oneOf": [
@@ -151,7 +158,8 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "mode"
+        "mode",
+        "addressing"
       ],
       "properties": {
         "mode": {
@@ -159,6 +167,13 @@
           "enum": [
             "gateway",
             "supervisor"
+          ]
+        },
+        "addressing": {
+          "type": "string",
+          "enum": [
+            "path",
+            "subdomain"
           ]
         }
       }
@@ -344,6 +359,181 @@
     },
     "affinity": {
       "type": "object"
+    },
+    "rollingUpdate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "maxSurge",
+        "maxUnavailable"
+      ],
+      "properties": {
+        "maxSurge": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        "maxUnavailable": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2147483647
+        }
+      }
+    },
+    "podDisruptionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "minAvailable"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "minAvailable": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        }
+      }
+    },
+    "drainSeconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600
+    },
+    "networkPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "allowedFrom",
+        "metricsFrom"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "allowedFrom": {
+          "$ref": "#/definitions/networkPeers"
+        },
+        "metricsFrom": {
+          "$ref": "#/definitions/networkPeers"
+        }
+      }
+    },
+    "topologySpreadConstraints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "maxSkew",
+          "topologyKey",
+          "whenUnsatisfiable"
+        ],
+        "properties": {
+          "maxSkew": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "topologyKey": {
+            "type": "string",
+            "minLength": 1
+          },
+          "whenUnsatisfiable": {
+            "type": "string",
+            "enum": [
+              "ScheduleAnyway",
+              "DoNotSchedule"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "networkPeers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "podSelector": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "matchLabels": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "matchExpressions": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "namespaceSelector": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "matchLabels": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "matchExpressions": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "ipBlock": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "cidr"
+            ],
+            "properties": {
+              "cidr": {
+                "type": "string",
+                "minLength": 1
+              },
+              "except": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "ipBlock"
+            ],
+            "maxProperties": 1
+          },
+          {
+            "not": {
+              "required": [
+                "ipBlock"
+              ]
+            }
+          }
+        ]
+      }
     }
   }
 }
