@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 type object = map[string]any
@@ -24,42 +26,18 @@ func forward(prefix, host string) object {
 	}
 }
 
-func reject(prefix string) object {
-	return object{"match": object{"prefix": prefix}, "direct_response": object{"status": 404}}
-}
-
 func snapshot(publicHost string, services routes) ([]byte, string, error) {
-	groups := map[string]map[string]string{}
-	var roots []string
-	for key, host := range services {
-		root := "/" + key.workspace + "/" + key.sandbox + "/"
-		if groups[root] == nil {
-			groups[root] = map[string]string{}
-			roots = append(roots, root)
-		}
-		groups[root][key.service] = host
+	rules := make([]object, 0, len(services)+1)
+	for _, host := range slices.Sorted(maps.Values(services)) {
+		// gatewayHost validates exactly one label before the configured domain.
+		// Keep that label intact for both readable and hashed Gateway URLs.
+		serviceLabel, _, _ := strings.Cut(host, ".")
+		rules = append(rules, forward("/"+serviceLabel+"/", host))
 	}
-	slices.Sort(roots)
-	var rules []object
-	for _, root := range roots {
-		group := groups[root]
-		var names []string
-		for name := range group {
-			if name != "" {
-				names = append(names, name)
-			}
-		}
-		slices.Sort(names)
-		for _, name := range names {
-			rules = append(rules, forward(root+"@"+name+"/", group[name]))
-		}
-		// Reserve the service segment even when the sandbox has a default service.
-		rules = append(rules, reject(root+"@"))
-		if host := group[""]; host != "" {
-			rules = append(rules, forward(root, host))
-		}
-	}
-	rules = append(rules, reject("/"))
+	rules = append(rules, object{
+		"match":           object{"prefix": "/"},
+		"direct_response": object{"status": 404},
+	})
 	resource := object{
 		"@type":         "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
 		"name":          "sandbox_services",

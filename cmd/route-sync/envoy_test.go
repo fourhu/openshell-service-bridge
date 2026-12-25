@@ -37,7 +37,10 @@ func (g *testGateway) ListServices(ctx context.Context, req *pb.ListServicesRequ
 		return nil, status.Error(codes.PermissionDenied, "unexpected discovery request")
 	}
 	if req.PageToken == "" {
-		return &pb.ListServicesResponse{Services: []*pb.ServiceEndpointResponse{service("", "default")}, NextPageToken: "page2"}, nil
+		return &pb.ListServicesResponse{
+			Services:      []*pb.ServiceEndpointResponse{service("", "dev--demo")},
+			NextPageToken: "page2",
+		}, nil
 	}
 	if req.PageToken != "page2" {
 		return nil, status.Error(codes.InvalidArgument, "unknown page")
@@ -45,7 +48,10 @@ func (g *testGateway) ListServices(ctx context.Context, req *pb.ListServicesRequ
 	if g.deleted.Load() {
 		return &pb.ListServicesResponse{}, nil
 	}
-	return &pb.ListServicesResponse{Services: []*pb.ServiceEndpointResponse{service("web", "named")}}, nil
+	return &pb.ListServicesResponse{Services: []*pb.ServiceEndpointResponse{
+		service("web", "dev--demo--web"),
+		service("api", "b7n4q2km5w3ty6xz"),
+	}}, nil
 }
 
 func TestEnvoy(t *testing.T) {
@@ -161,14 +167,20 @@ func TestEnvoy(t *testing.T) {
 		}
 		t.Fatalf("%s got %s, want %d %q", url, got, want, body)
 	}
-	const base = "https://127.0.0.1:8443/dev/demo/"
-	check(base+"@web/api?q=x", 200, "named.apps.internal /api?q=x")
+	const base = "https://127.0.0.1:8443/"
+	check(base+"dev--demo--web/api?q=x", 200, "dev--demo--web.apps.internal /api?q=x")
 	check("http://127.0.0.1:8081/ready", 200, "")
-	check(base, 200, "default.apps.internal /")
-	check(base+"@missing/", 404, "")
-	check("https://127.0.0.1:8443/dev/demo2/", 404, "")
+	check(base+"dev--demo/", 200, "dev--demo.apps.internal /")
+	check(base+"dev--demo/web/index.html", 200, "dev--demo.apps.internal /web/index.html")
+	check(base+"b7n4q2km5w3ty6xz/status", 200, "b7n4q2km5w3ty6xz.apps.internal /status")
+	check(base+"dev--demo--api/status", 404, "")
+	check(base+"dev--demo--missing/", 404, "")
+	check(base+"dev--demo--web2/", 404, "")
+	check(base+"dev--demo2/", 404, "")
+	check(base+"dev/demo/@web/", 404, "")
 	gateway.deleted.Store(true)
-	check(base+"@web/", 404, "")
-	check(base+"ok", 200, "default.apps.internal /ok")
+	check(base+"dev--demo--web/", 404, "")
+	check(base+"b7n4q2km5w3ty6xz/", 404, "")
+	check(base+"dev--demo/ok", 200, "dev--demo.apps.internal /ok")
 	check("http://127.0.0.1:8081/ready", 200, "")
 }

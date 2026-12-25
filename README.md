@@ -1,6 +1,6 @@
 # OpenShell Service Bridge
 
-OpenShell Service Bridge gives each tenant one HTTPS hostname for all services published with `openshell service expose`. It routes requests by workspace, sandbox, and service name. You can add a service without adding a public DNS record or issuing a new public certificate.
+OpenShell Service Bridge gives each tenant one HTTPS hostname for all services published with `openshell service expose`. It uses the Gateway's service hostname label as the first URL path segment. You can add a service without adding a public DNS record or issuing a new public certificate.
 
 The bridge targets **OpenShell v0.1.11** on Kubernetes and forwards application traffic through the existing OpenShell Gateway.
 
@@ -12,15 +12,23 @@ With the bridge deployed, expose a web server listening on port 8080 in the `san
 openshell service expose sandbox1 8080 web --workspace dev
 ```
 
-Once the bridge syncs the service, open `https://apps.example.com/dev/sandbox1/@web/`. The CLI prints the native Gateway URL. Your platform can build the bridge URL from the public hostname and the names in the command.
+With OpenShell's default naming policy, open `https://apps.example.com/dev--sandbox1--web/` after the bridge syncs. The CLI still prints the native OpenShell URL.
+
+To generate links, read `gateway_url` from `ListServices`. Take the DNS label before the configured `gateway.serviceDomain` and use it unchanged under the public hostname. This also works when the Gateway uses hashed names.
+
+| Gateway hostname | Bridge path |
+|---|---|
+| `dev--sandbox1.apps.internal` | `/dev--sandbox1/` |
+| `dev--sandbox1--web.apps.internal` | `/dev--sandbox1--web/` |
+| `b7n4q2km5w3ty6xz.apps.internal` | `/b7n4q2km5w3ty6xz/` |
 
 | Request path | Destination |
 |---|---|
-| `/dev/sandbox1/@web/api?q=1` | `/api?q=1` on the named service `web` |
-| `/dev/sandbox1/` | `/` on the default service, if published |
-| `/dev/sandbox1/@missing/` | HTTP 404, even when a default service exists |
+| `/dev--sandbox1--web/api?q=1` | `/api?q=1` on the named service `web` |
+| `/dev--sandbox1/web/index.html` | `/web/index.html` on the default service, if published |
+| `/dev--sandbox1--missing/` | HTTP 404, even when a default service exists |
 
-Keep the trailing slash on the service prefix. To publish the default service, omit the service name in the command.
+Keep the trailing slash on the service prefix. When upgrading from the previous path layout, regenerate links and update application base URLs. The bridge returns 404 for the old nested routes. To publish the default service, omit the service name in the command.
 
 ```sh
 openshell service expose sandbox1 8080 --workspace dev
@@ -78,10 +86,10 @@ Provide a discovery certificate, a token, or both. For token-only discovery, set
 
 ### 3. Install the bridge
 
-Save the example below as `tenant.yaml`. Replace the hostnames, workspaces, and Secret names with your deployment values. The Gateway certificate must cover `gateway.serverName` in its DNS subject alternative names. Both containers use the same Gateway TLS port. The example assumes the Gateway requires a client certificate from Envoy.
+Save the example below as `tenant.yaml`. Set `image` to a [build of this revision](#build-and-test) available to your cluster. The example uses the local build tag. Replace the hostnames, workspaces, and Secret names with your deployment values. The Gateway certificate must cover `gateway.serverName` in its DNS subject alternative names. Both containers use the same Gateway TLS port. The example assumes the Gateway requires a client certificate from Envoy.
 
 ```yaml
-image: joe4hu/openshell-service-bridge:dev-747a8d31e2a1
+image: openshell-service-bridge:0.1.0
 publicHost: apps.example.com
 workspaces: [dev, prod]
 tlsSecret: apps-tls
@@ -117,7 +125,7 @@ kubectl -n openshell port-forward svc/service-bridge 18443:443
 In another terminal, request the published service. This example assumes the client trusts the CA that issued the public certificate.
 
 ```sh
-curl --resolve apps.example.com:18443:127.0.0.1 https://apps.example.com:18443/dev/sandbox1/@web/
+curl --resolve apps.example.com:18443:127.0.0.1 https://apps.example.com:18443/dev--sandbox1--web/
 ```
 
 ## Access control

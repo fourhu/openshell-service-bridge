@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -94,6 +95,40 @@ func TestIndependentExpiry(t *testing.T) {
 	r.update(result{"prod", nil, status.Error(codes.PermissionDenied, "denied")}, now.Add(time.Minute), time.Minute, 4096)
 	if got, _ := r.current(now.Add(time.Minute)); len(got) != 0 {
 		t.Fatal(got)
+	}
+}
+
+func TestGatewayLabelsInSnapshot(t *testing.T) {
+	services := routes{
+		{"dev", "demo", ""}:     "dev--demo.apps.internal",
+		{"dev", "demo", "web"}:  "dev--demo--web.apps.internal",
+		{"prod", "demo", "api"}: "b7n4q2km5w3ty6xz.apps.internal",
+	}
+	data, _, err := snapshot("apps.example.com", services)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		Resources []struct {
+			Hosts []struct {
+				Routes []object `json:"routes"`
+			} `json:"virtual_hosts"`
+		} `json:"resources"`
+	}
+	if err := json.Unmarshal(data, &response); err != nil {
+		t.Fatal(err)
+	}
+	rules := response.Resources[0].Hosts[0].Routes
+	if len(rules) != len(services)+1 {
+		t.Fatalf("expected one prefix per service and one fallback, got %v", rules)
+	}
+	want := []string{"b7n4q2km5w3ty6xz", "dev--demo--web", "dev--demo"}
+	for i, label := range want {
+		match := rules[i]["match"].(object)
+		action := rules[i]["route"].(object)
+		if match["prefix"] != "/"+label+"/" || action["host_rewrite_literal"] != label+".apps.internal" {
+			t.Fatalf("unexpected route for %q: %v", label, rules[i])
+		}
 	}
 }
 
