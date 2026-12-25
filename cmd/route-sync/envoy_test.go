@@ -68,6 +68,10 @@ func (g *testGateway) ListServices(ctx context.Context, req *pb.ListServicesRequ
 
 // Model a sandbox app mounted at / that sends the browser to /login.
 func redirectResponse(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Path == "/fixture" {
+		pathFixture(w, r)
+		return true
+	}
 	if r.URL.Path == "/" && r.Host == "dev--demo--web.apps.internal" {
 		w.Header().Set("Location", "/login")
 		w.WriteHeader(http.StatusFound)
@@ -269,6 +273,7 @@ func checkEnvoy(t *testing.T, mode string) {
 		check(base+"api?q=x", 200, "dev--demo--web.apps.internal /api?q=x")
 		check(base, 200, "login on dev--demo--web.apps.internal")
 		location("", 302, "/login")
+		testPathResponse(t, client, base, host, "", false)
 		check(base+"_next/static/main.js", 200, "dev--demo--web.apps.internal /_next/static/main.js")
 		check(base+"api/web-auth", 200, "dev--demo--web.apps.internal /api/web-auth")
 		check(base+"dev--demo/other", 200, "dev--demo--web.apps.internal /dev--demo/other")
@@ -288,6 +293,7 @@ func checkEnvoy(t *testing.T, mode string) {
 		check(url, 200, "first dev--demo--web.apps.internal /api?q=x HTTP/1.1")
 		check(base+"dev--demo--web/", 200, "login on dev--demo--web.apps.internal")
 		check(base+"dev--demo--web/prefix", 200, "/dev--demo--web")
+		testPathResponse(t, client, base, host, "/dev--demo--web", false)
 		check("http://127.0.0.1:8081/ready", 200, "")
 		check(base+"dev--demo/", 404, "")
 		client.CloseIdleConnections()
@@ -321,6 +327,7 @@ func checkEnvoy(t *testing.T, mode string) {
 	check(base+"dev--demo--web/_next/static/main.js", 200, "dev--demo--web.apps.internal /_next/static/main.js")
 	check(base+"dev--demo--web/api/web-auth", 200, "dev--demo--web.apps.internal /api/web-auth")
 	location("dev--demo--web/", 302, "/dev--demo--web/login")
+	testPathResponse(t, client, base, host, "/dev--demo--web", true)
 	for _, tc := range []struct {
 		code         int
 		target, want string
