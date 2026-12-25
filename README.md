@@ -41,7 +41,17 @@ Keep the trailing slash on the service prefix. When upgrading from the previous 
 openshell service expose sandbox1 8080 --workspace dev
 ```
 
-Configure the application's external base URL to include its path prefix if it uses absolute links, redirects, cookies, or WebSockets. Applications on the same HTTPS host and port share a browser origin. Use this layout for mutually trusted web applications.
+### Redirects on one hostname
+
+Path mode works on a single HTTPS hostname and port 443. Route-sync derives every prefix from discovery. No per-service route entries or wildcard DNS are required. Both Gateway and Supervisor modes pass the selected prefix in `X-Forwarded-Prefix`, replacing any client-supplied value.
+
+For a request to `https://apps.example.com/dev--sandbox1--web/`, the app receives `/` and `X-Forwarded-Prefix: /dev--sandbox1--web`. When it responds with `302 Location: /login?next=%2F`, Envoy sends `Location: /dev--sandbox1--web/login?next=%2F`. The next request reaches the same app at `/login?next=%2F`.
+
+The response filter covers 301, 302, 303, 307 and 308. It accepts root-relative locations and absolute HTTP(S) locations with the configured public hostname and no explicit port or port 443. It preserves the status, query string and fragment. Already-prefixed paths, relative links, network-path references such as `//id.example.com/`, and external hosts pass through unchanged. Set `routing.rewriteRedirects: false` if a shared login endpoint intentionally lives at the public root.
+
+A redirect is only one part of application compatibility. Envoy does not rewrite HTML, JavaScript, cookies, service workers or WebSocket URLs. An app that sends `fetch("/api/web-auth")` or loads `/_next/static/...` outside its mount loses the service label. The bridge never guesses the destination from a Referer or the last service visited. Use the forwarded prefix to generate browser URLs, set the application's external base path and scope cookies to the mount. All paths share one browser origin. Use this layout only for mutually trusted web applications.
+
+For example, [Pi Web 0.25.0](https://github.com/agegr/pi-web/blob/9e1f32bed86f9b2c9f0bfb98d66d37d00fe628ff/app/login/page.tsx#L33) posts to a root-relative API path. Rewriting the first login redirect alone does not make that build prefix-aware. Verify asset and API URLs in the browser's Network panel. The app or its packaging must support the mount for the entire flow, including its origin checks.
 
 ## How routing works
 

@@ -49,6 +49,8 @@ routing:
   mode: gateway
   # path shares a browser origin. subdomain requires wildcard DNS and TLS.
   addressing: path
+  # Keep root-relative HTTP redirects under the matched path prefix.
+  rewriteRedirects: true
 
 # Both modes use the Gateway for discovery. Only gateway routing uses
 # serviceDomain and clientSecret for application requests.

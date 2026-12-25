@@ -17,9 +17,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -64,6 +66,30 @@ func (g *testGateway) ListServices(ctx context.Context, req *pb.ListServicesRequ
 	}}, nil
 }
 
+// Model a sandbox app mounted at / that sends the browser to /login.
+func redirectResponse(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Path == "/" && r.Host == "dev--demo--web.apps.internal" {
+		w.Header().Set("Location", "/login")
+		w.WriteHeader(http.StatusFound)
+		return true
+	}
+	if r.URL.Path == "/prefix" {
+		fmt.Fprint(w, strings.Join(r.Header.Values("X-Forwarded-Prefix"), ","))
+		return true
+	}
+	if r.URL.Path == "/redirect" {
+		code, _ := strconv.Atoi(r.URL.Query().Get("status"))
+		w.Header().Set("Location", r.URL.Query().Get("to"))
+		w.WriteHeader(code)
+		return true
+	}
+	if r.URL.Path == "/login" {
+		fmt.Fprint(w, "login on "+r.Host)
+		return true
+	}
+	return false
+}
+
 func TestEnvoy(t *testing.T) {
 	for _, mode := range []string{"gateway", "subdomain", "watch", "snapshot"} {
 		t.Run(mode, func(t *testing.T) { checkEnvoy(t, mode) })
@@ -88,6 +114,9 @@ func checkEnvoy(t *testing.T, mode string) {
 		}
 		if r.TLS.ServerName != "example.com" || r.Header.Get("Authorization") != "" {
 			w.WriteHeader(400)
+			return
+		}
+		if redirectResponse(w, r) {
 			return
 		}
 		fmt.Fprintf(w, "%s %s", r.Host, r.RequestURI)
@@ -200,6 +229,7 @@ func checkEnvoy(t *testing.T, mode string) {
 				t.Fatal(err)
 			}
 			req.Host = host
+			req.Header.Set("X-Forwarded-Prefix", "/untrusted")
 			resp, err := client.Do(req)
 			if err == nil {
 				data, err := io.ReadAll(resp.Body)
@@ -216,9 +246,31 @@ func checkEnvoy(t *testing.T, mode string) {
 		t.Fatalf("%s got %s, want %d %q", url, got, want, body)
 	}
 	const base = "https://127.0.0.1:8443/"
+	// Inspect the first response without following any external redirects.
+	location := func(path string, code int, want string) {
+		t.Helper()
+		req, err := http.NewRequest("GET", base+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		single := &http.Client{Transport: client.Transport, Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		resp, err := single.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got := resp.Header.Get("Location"); resp.StatusCode != code || got != want {
+			t.Fatalf("GET %s: %d Location %q, want %d %q", path, resp.StatusCode, got, code, want)
+		}
+	}
 	if isolated {
 		host = "dev--demo--web.example.com:8443"
 		check(base+"api?q=x", 200, "dev--demo--web.apps.internal /api?q=x")
+		check(base, 200, "login on dev--demo--web.apps.internal")
+		location("", 302, "/login")
+		check(base+"_next/static/main.js", 200, "dev--demo--web.apps.internal /_next/static/main.js")
+		check(base+"api/web-auth", 200, "dev--demo--web.apps.internal /api/web-auth")
 		check(base+"dev--demo/other", 200, "dev--demo--web.apps.internal /dev--demo/other")
 		host = "b7n4q2km5w3ty6xz.example.com"
 		check(base, 200, "b7n4q2km5w3ty6xz.apps.internal /")
@@ -234,6 +286,8 @@ func checkEnvoy(t *testing.T, mode string) {
 	if mode != "gateway" {
 		const url = base + "dev--demo--web/api?q=x"
 		check(url, 200, "first dev--demo--web.apps.internal /api?q=x HTTP/1.1")
+		check(base+"dev--demo--web/", 200, "login on dev--demo--web.apps.internal")
+		check(base+"dev--demo--web/prefix", 200, "/dev--demo--web")
 		check("http://127.0.0.1:8081/ready", 200, "")
 		check(base+"dev--demo/", 404, "")
 		client.CloseIdleConnections()
@@ -258,6 +312,36 @@ func checkEnvoy(t *testing.T, mode string) {
 		return
 	}
 	check(base+"dev--demo--web/api?q=x", 200, "dev--demo--web.apps.internal /api?q=x")
+	check(base+"dev--demo--web/", 200, "login on dev--demo--web.apps.internal")
+	check(base+"login", 404, "")
+	check(base+"api/web-auth", 404, "")
+	check(base+"_next/static/main.js", 404, "")
+	check(base+"dev--demo--web/prefix", 200, "/dev--demo--web")
+	check(base+"b7n4q2km5w3ty6xz/prefix", 200, "/b7n4q2km5w3ty6xz")
+	check(base+"dev--demo--web/_next/static/main.js", 200, "dev--demo--web.apps.internal /_next/static/main.js")
+	check(base+"dev--demo--web/api/web-auth", 200, "dev--demo--web.apps.internal /api/web-auth")
+	location("dev--demo--web/", 302, "/dev--demo--web/login")
+	for _, tc := range []struct {
+		code         int
+		target, want string
+	}{
+		{301, "/", "/dev--demo--web/"},
+		{302, "/login?next=%2Fhome#form", "/dev--demo--web/login?next=%2Fhome#form"},
+		{303, "/dev--demo--web/login", "/dev--demo--web/login"},
+		{307, "/dev--demo--web2/login", "/dev--demo--web/dev--demo--web2/login"},
+		{308, "/login", "/dev--demo--web/login"},
+		{302, "login", "login"},
+		{302, "https://example.com/login", "/dev--demo--web/login"},
+		{302, "https://example.com:443/login?next=/", "/dev--demo--web/login?next=/"},
+		{307, "http://example.com/login", "/dev--demo--web/login"},
+		{302, "https://example.com.other.test/login", "https://example.com.other.test/login"},
+		{302, "https://id.example.com/login", "https://id.example.com/login"},
+		{302, "//id.example.com/login", "//id.example.com/login"},
+		{201, "/resource", "/resource"},
+	} {
+		location("dev--demo--web/redirect?status="+strconv.Itoa(tc.code)+"&to="+url.QueryEscape(tc.target), tc.code, tc.want)
+	}
+	location("b7n4q2km5w3ty6xz/redirect?status=302&to=%2Flogin", 302, "/b7n4q2km5w3ty6xz/login")
 	check("http://127.0.0.1:8081/ready", 200, "")
 	check(base+"dev--demo/", 200, "dev--demo.apps.internal /")
 	check(base+"dev--demo/web/index.html", 200, "dev--demo.apps.internal /web/index.html")
@@ -390,6 +474,9 @@ func startListener(t *testing.T, pair tls.Certificate, name string) uint32 {
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS.ServerName != r.Host || r.Header.Get("Authorization") != "" {
 			w.WriteHeader(http.StatusMisdirectedRequest)
+			return
+		}
+		if redirectResponse(w, r) {
 			return
 		}
 		fmt.Fprintf(w, "%s %s %s %s", name, r.Host, r.RequestURI, r.Proto)

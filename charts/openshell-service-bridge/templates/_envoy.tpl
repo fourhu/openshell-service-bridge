@@ -63,6 +63,39 @@ static_resources:
                     path_config_source:
                       path: /routes/routes.json
                 http_filters:
+                  {{- if and (eq .Values.routing.addressing "path") .Values.routing.rewriteRedirects }}
+                  - name: envoy.filters.http.lua
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+                      default_source_code:
+                        inline_string: |
+                          function envoy_on_response(handle)
+                            local headers = handle:headers()
+                            local status = headers:get(":status")
+                            if status ~= "301" and status ~= "302" and status ~= "303"
+                              and status ~= "307" and status ~= "308" then return end
+
+                            local location = headers:get("location")
+                            if not location then return end
+                            local metadata = handle:metadata()
+                            local prefix = metadata:get("prefix")
+                            if not prefix then return end
+
+                            -- Only the configured public authority belongs to this bridge.
+                            local authority, rest = location:match("^https?://([^/?#]+)(/.*)$")
+                            if authority then
+                              local host = metadata:get("public_host")
+                              if authority:lower() ~= host and authority:lower() ~= host .. ":443" then return end
+                              location = rest
+                            end
+                            if location:sub(1, 1) ~= "/" or location:sub(2, 2) == "/"
+                              or location:find("\\\\", 1, true) then return end
+
+                            local path = location:match("^[^?#]*")
+                            if path == prefix or path:sub(1, #prefix + 1) == prefix .. "/" then return end
+                            headers:replace("location", prefix .. location)
+                          end
+                  {{- end }}
                   - name: envoy.filters.http.router
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

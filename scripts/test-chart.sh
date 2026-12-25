@@ -22,10 +22,14 @@ reject() {
 }
 
 render
+expect 'select(.kind == "ConfigMap") | .data."envoy.yaml" | contains("envoy.filters.http.lua")'
 expect 'select(.kind == "NetworkPolicy") | (.spec.ingress | length) == 0'
 expect '[select(.kind == "PodDisruptionBudget")] | length == 0'
 expect 'select(.kind == "Deployment") | .spec.template.spec.terminationGracePeriodSeconds == 25'
 expect 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envoy") | .lifecycle.preStop.exec.command[1] == "--drain=20s"'
+
+render --set routing.rewriteRedirects=false
+expect 'select(.kind == "ConfigMap") | .data."envoy.yaml" | contains("envoy.filters.http.lua") | not'
 
 cat > "$work/peers.yaml" <<'YAML'
 replicaCount: 2
@@ -43,6 +47,7 @@ networkPolicy:
           app: prometheus
 YAML
 render -f "$work/peers.yaml" --set routing.addressing=subdomain,drainSeconds=12
+expect 'select(.kind == "ConfigMap") | .data."envoy.yaml" | contains("envoy.filters.http.lua") | not'
 expect 'select(.kind == "NetworkPolicy") | .spec.ingress[0].ports[0].port == 8443 and .spec.ingress[1].ports[0].port == 8081'
 expect 'select(.kind == "NetworkPolicy") | .spec.ingress[0].from[0].podSelector.matchLabels.app == "proxy"'
 expect 'select(.kind == "PodDisruptionBudget") | .spec.minAvailable == 1 and .spec.selector.matchLabels."app.kubernetes.io/instance" == "check"'

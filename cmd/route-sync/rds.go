@@ -39,7 +39,19 @@ func snapshot(publicHost string, services routes, subdomains bool) ([]byte, stri
 		if subdomains {
 			hosts = append(hosts, object{"name": serviceLabel, "domains": []string{serviceLabel + "." + publicHost}, "routes": []object{forward("/", target)}})
 		} else {
-			rules = append(rules, forward("/"+serviceLabel+"/", target))
+			prefix := "/" + serviceLabel
+			rule := forward(prefix+"/", target)
+			// Give prefix-aware apps a trusted mount point even when the
+			// client supplied a conflicting X-Forwarded-Prefix header.
+			rule["request_headers_to_add"] = []object{{
+				"header":        object{"key": "x-forwarded-prefix", "value": prefix},
+				"append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+			}}
+			// Bind redirects to the selected route, independent of client-supplied headers.
+			rule["metadata"] = object{"filter_metadata": object{
+				"envoy.filters.http.lua": object{"prefix": prefix, "public_host": publicHost},
+			}}
+			rules = append(rules, rule)
 		}
 	}
 	rules = append(rules, object{

@@ -68,6 +68,7 @@ Two replicas × two workspaces × one stream per workspace already use four stre
 ## Operational limits
 
 - Gateway mode omits HTTP/2-only services. Unmatched paths return 404. Check the warning logs and `openshell_service_bridge_skipped_services` at `/metrics` on port 8081. For HTTP/2 backends, use Supervisor with HTTP/2 through the entire request path.
+- In path mode, the bridge sets `X-Forwarded-Prefix` from discovery and keeps redirects like `/login` under that prefix. Root-relative JavaScript requests, asset links and cookies still need application support. See [redirects on one hostname](../../README.md#redirects-on-one-hostname).
 - All paths on one host share a browser origin. For separate origins, use `routing.addressing: subdomain`, wildcard DNS and wildcard TLS. Do not share parent-domain cookies between untrusted applications.
 - Each Pod maintains its own route view. Updates converge asynchronously. Clients must reconnect long-lived streams after termination. See the [rollout and discovery guide](../../README.md#replicas-and-rollouts) for concurrency limits and failure behavior.
 
@@ -83,6 +84,7 @@ See [values.yaml](values.yaml) for all defaults and [values.schema.json](values.
 | `drainSeconds` | Graceful Envoy drain time, plus five seconds for Pod exit | `20` |
 | `networkPolicy.enabled` | Manage inbound Pod access | `true` |
 | `networkPolicy.allowedFrom`, `networkPolicy.metricsFrom` | Kubernetes NetworkPolicyPeer lists for HTTPS and status ports | `[]` each |
+| `routing.rewriteRedirects` | Prefix root-relative and public-host HTTP redirects in path mode | `true` |
 | `routing.addressing` | `path` or `subdomain` | `path` |
 | `replicaCount` | Number of bridge Pods | `1` |
 | `image.repository` | Shared image for both containers | `joe4hu/openshell-service-bridge` |

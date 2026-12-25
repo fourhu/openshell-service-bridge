@@ -159,7 +159,8 @@
       "additionalProperties": false,
       "required": [
         "mode",
-        "addressing"
+        "addressing",
+        "rewriteRedirects"
       ],
       "properties": {
         "mode": {
@@ -169,6 +170,7 @@
             "supervisor"
           ]
         },
+        "rewriteRedirects": { "type": "boolean" },
         "addressing": {
           "type": "string",
           "enum": [
