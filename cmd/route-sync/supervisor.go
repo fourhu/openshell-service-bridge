@@ -57,6 +57,9 @@ func getSnapshot(ctx context.Context, client pb.ServiceDiscoveryClient, workspac
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	// Queue time does not consume the RPC deadline.
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 	ctx, err := authenticated(ctx, c.tokenFile)
 	if err != nil {
 		return nil, err
@@ -95,7 +98,7 @@ func watch(ctx context.Context, c config, workspace string, updates chan<- resul
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(delay):
+		case <-time.After(jitter(delay)):
 			delay = min(2*delay, 30*time.Second)
 		}
 	}

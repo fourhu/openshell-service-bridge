@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
+	"math/rand/v2"
 	"net/netip"
 	"net/url"
 	"os"
@@ -105,7 +106,7 @@ func scope(workspace string) *model.WorkspaceSelector {
 	return &model.WorkspaceSelector{Selection: &model.WorkspaceSelector_Workspace{Workspace: workspace}}
 }
 
-func collect(ctx context.Context, client pb.OpenShellClient, workspace, domain, tokenFile string, limit int) (routes, error) {
+func collect(ctx context.Context, client pb.OpenShellClient, workspace, domain, tokenFile string, limit int, metrics *skipMetrics) (routes, error) {
 	ctx, err := authenticated(ctx, tokenFile)
 	if err != nil {
 		return nil, err
@@ -115,6 +116,7 @@ func collect(ctx context.Context, client pb.OpenShellClient, workspace, domain, 
 		PageSize:       500,
 	}
 	found := make(routes)
+	skipped := make(map[endpoint]string)
 	remaining := limit
 	seen := map[string]bool{}
 	for {
@@ -131,7 +133,8 @@ func collect(ctx context.Context, client pb.OpenShellClient, workspace, domain, 
 			if ep.GetMetadata().GetWorkspace() != workspace {
 				return nil, status.Error(codes.DataLoss, "unexpected workspace in ListServices")
 			}
-			if !ep.GetDomain() || item.GatewayUrl == "" || ep.BackendHttpVersion == pb.ServiceBackendHttpVersion_SERVICE_BACKEND_HTTP_VERSION_HTTP2 {
+			if reason := skipReason(item); reason != "" {
+				skipped[endpoint{workspace, ep.Sandbox, ep.Name}] = reason
 				continue
 			}
 			if !label.MatchString(ep.Sandbox) || (ep.Name != "" && !label.MatchString(ep.Name)) {
@@ -149,6 +152,7 @@ func collect(ctx context.Context, client pb.OpenShellClient, workspace, domain, 
 		}
 		token := page.NextPageToken
 		if token == "" {
+			metrics.record(workspace, skipped)
 			return found, nil
 		}
 		if seen[token] {
@@ -220,7 +224,20 @@ func readIdentity(cert, key string) (tls.Certificate, error) {
 	return pair, nil
 }
 
+// Spread requests without extending the configured interval or stale budget.
+func jitter(d time.Duration) time.Duration {
+	if d < 10 {
+		return d
+	}
+	return d - rand.N(d/10)
+}
+
 func poll(ctx context.Context, c config, workspace string, updates chan<- result, slots chan struct{}) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(rand.N(min(c.interval, time.Second))):
+	}
 	var conn *grpc.ClientConn
 	var renew time.Time
 	defer func() {
@@ -241,13 +258,13 @@ func poll(ctx context.Context, c config, workspace string, updates chan<- result
 		}
 		var services routes
 		if err == nil {
-			request, cancel := context.WithTimeout(ctx, c.timeout)
 			if c.mode == "supervisor" {
-				services, err = getSnapshot(request, pb.NewServiceDiscoveryClient(conn), workspace, c, slots)
+				services, err = getSnapshot(ctx, pb.NewServiceDiscoveryClient(conn), workspace, c, slots)
 			} else {
-				services, err = collect(request, pb.NewOpenShellClient(conn), workspace, c.domain, c.tokenFile, c.maxRoutes)
+				request, cancel := context.WithTimeout(ctx, c.timeout)
+				services, err = collect(request, pb.NewOpenShellClient(conn), workspace, c.domain, c.tokenFile, c.maxRoutes, c.skipped)
+				cancel()
 			}
-			cancel()
 		}
 		select {
 		case <-ctx.Done():
@@ -268,7 +285,7 @@ func poll(ctx context.Context, c config, workspace string, updates chan<- result
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(delay):
+		case <-time.After(jitter(delay)):
 		}
 	}
 }

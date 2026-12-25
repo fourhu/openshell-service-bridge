@@ -81,7 +81,7 @@ func TestLeaseRenewalAndExpiryDuringOutage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rds, _, err := snapshot("apps.example.com", routes)
+		rds, _, err := snapshot("apps.example.com", routes, false)
 		if err != nil {
 			t.Fatal(err)
 		}

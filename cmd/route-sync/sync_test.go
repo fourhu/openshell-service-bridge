@@ -50,7 +50,7 @@ func TestCollect(t *testing.T) {
 	direct.GatewayUrl = ""
 	named := service("web", "xyz234")
 	page := &pb.ListServicesResponse{Services: []*pb.ServiceEndpointResponse{named, direct}}
-	got, err := collect(t.Context(), pages{second: page}, "dev", "apps.internal", "", 4096)
+	got, err := collect(t.Context(), pages{second: page}, "dev", "apps.internal", "", 4096, &skipMetrics{})
 	want := routes{{"dev", "demo", ""}: {host: "default.apps.internal"}, {"dev", "demo", "web"}: {host: "xyz234.apps.internal"}}
 	if err != nil || !maps.Equal(got, want) {
 		t.Fatalf("got %v: %v", got, err)
@@ -70,7 +70,7 @@ func TestRejectPartialResults(t *testing.T) {
 		"wrong domain":    {Services: []*pb.ServiceEndpointResponse{invalid}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, err := collect(t.Context(), pages{second: page}, "dev", "apps.internal", "", 4096)
+			got, err := collect(t.Context(), pages{second: page}, "dev", "apps.internal", "", 4096, &skipMetrics{})
 			if err == nil || got != nil {
 				t.Fatalf("accepted incomplete result: %v", got)
 			}
@@ -104,7 +104,7 @@ func TestGatewayLabelsInSnapshot(t *testing.T) {
 		{"dev", "demo", "web"}:  {host: "dev--demo--web.apps.internal"},
 		{"prod", "demo", "api"}: {host: "b7n4q2km5w3ty6xz.apps.internal"},
 	}
-	data, _, err := snapshot("apps.example.com", services)
+	data, _, err := snapshot("apps.example.com", services, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestGatewayLabelsInSnapshot(t *testing.T) {
 
 func TestNoRewrite(t *testing.T) {
 	dst := filepath.Join(t.TempDir(), "routes.json")
-	data, _, err := snapshot("apps.example.com", routes{})
+	data, _, err := snapshot("apps.example.com", routes{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

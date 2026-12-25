@@ -30,24 +30,35 @@ func sorted(services routes) []route {
 	return slices.SortedFunc(maps.Values(services), func(a, b route) int { return strings.Compare(a.host, b.host) })
 }
 
-func snapshot(publicHost string, services routes) ([]byte, string, error) {
+func snapshot(publicHost string, services routes, subdomains bool) ([]byte, string, error) {
+	hosts := []object{}
 	rules := make([]object, 0, len(services)+1)
 	for _, target := range sorted(services) {
 		// Keep both readable and hashed service labels intact.
 		serviceLabel, _, _ := strings.Cut(target.host, ".")
-		rules = append(rules, forward("/"+serviceLabel+"/", target))
+		if subdomains {
+			hosts = append(hosts, object{"name": serviceLabel, "domains": []string{serviceLabel + "." + publicHost}, "routes": []object{forward("/", target)}})
+		} else {
+			rules = append(rules, forward("/"+serviceLabel+"/", target))
+		}
 	}
 	rules = append(rules, object{
 		"match":           object{"prefix": "/"},
 		"direct_response": object{"status": 404},
 	})
+	if !subdomains {
+		hosts = append(hosts, object{"name": "apps", "domains": []string{publicHost}, "routes": rules})
+	} else {
+		// Explicit fallback also keeps an empty initial configuration valid.
+		hosts = append(hosts, object{"name": "_unknown", "domains": []string{"*"}, "routes": rules})
+	}
 	resource := object{
 		"@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
 		"name":  "sandbox_services",
 		// CDS and RDS files can load in either order. A missing immutable
 		// cluster fails closed until Envoy activates it.
 		"validate_clusters": false,
-		"virtual_hosts":     []object{{"name": "apps", "domains": []string{publicHost}, "routes": rules}},
+		"virtual_hosts":     hosts,
 	}
 	return response([]object{resource})
 }

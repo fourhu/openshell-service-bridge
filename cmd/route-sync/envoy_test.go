@@ -54,19 +54,27 @@ func (g *testGateway) ListServices(ctx context.Context, req *pb.ListServicesRequ
 	if g.deleted.Load() {
 		return &pb.ListServicesResponse{}, nil
 	}
+	h2 := service("h2", "dev--demo--h2")
+	h2.Endpoint.BackendHttpVersion = pb.ServiceBackendHttpVersion_SERVICE_BACKEND_HTTP_VERSION_HTTP2
+	h2.GatewayUrl = ""
 	return &pb.ListServicesResponse{Services: []*pb.ServiceEndpointResponse{
+		h2,
 		service("web", "dev--demo--web"),
 		service("api", "b7n4q2km5w3ty6xz"),
 	}}, nil
 }
 
 func TestEnvoy(t *testing.T) {
-	for _, mode := range []string{"gateway", "watch", "snapshot"} {
+	for _, mode := range []string{"gateway", "subdomain", "watch", "snapshot"} {
 		t.Run(mode, func(t *testing.T) { checkEnvoy(t, mode) })
 	}
 }
 
 func checkEnvoy(t *testing.T, mode string) {
+	isolated := mode == "subdomain"
+	if isolated {
+		mode = "gateway"
+	}
 	gateway := &testGateway{}
 	rpc := grpc.NewServer()
 	pb.RegisterOpenShellServer(rpc, gateway)
@@ -103,10 +111,14 @@ func checkEnvoy(t *testing.T, mode string) {
 	write("tls.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
 	cert := write("tls.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]}))
 	address := upstream.Listener.Addr().String()
-	cfg := config{mode: "gateway", gateway: address, serverName: "example.com", ca: cert, tokenFile: write("token", []byte("fixture")),
+	cfg := config{snapshotConcurrency: 1, mode: "gateway", gateway: address, serverName: "example.com", ca: cert, tokenFile: write("token", []byte("fixture")),
 		publicHost: "example.com", domain: "apps.internal", workspaces: []string{"dev"},
 		interval: 150 * time.Millisecond, timeout: time.Second, maxRoutes: 4096, maxStale: 5 * time.Second, output: filepath.Join(dir, "routes.json")}
 	settings := "gateway.host=127.0.0.1,gateway.serverName=example.com"
+	if isolated {
+		cfg.subdomains = true
+		settings += ",routing.addressing=subdomain"
+	}
 	if mode != "gateway" {
 		cfg.mode = "supervisor"
 		cfg.supervisorDiscovery = mode
@@ -166,7 +178,7 @@ func checkEnvoy(t *testing.T, mode string) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	cmd := exec.Command("envoy", "--concurrency", "1", "--disable-hot-restart", "-l", "warning", "-c", write("bootstrap.yaml", []byte(bootstrap)))
+	cmd := exec.Command("envoy", "--concurrency", "1", "--disable-hot-restart", "--drain-strategy", "immediate", "--drain-time-s", "1", "-l", "warning", "-c", write("bootstrap.yaml", []byte(bootstrap)))
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -177,6 +189,7 @@ func checkEnvoy(t *testing.T, mode string) {
 	roots.AddCert(upstream.Certificate())
 	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "example.com"}}}
 	defer client.CloseIdleConnections()
+	host := "example.com:8443"
 	check := func(url string, want int, body string) {
 		t.Helper()
 		deadline := time.Now().Add(8 * time.Second)
@@ -186,7 +199,7 @@ func checkEnvoy(t *testing.T, mode string) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			req.Host = "example.com:8443"
+			req.Host = host
 			resp, err := client.Do(req)
 			if err == nil {
 				data, err := io.ReadAll(resp.Body)
@@ -203,6 +216,21 @@ func checkEnvoy(t *testing.T, mode string) {
 		t.Fatalf("%s got %s, want %d %q", url, got, want, body)
 	}
 	const base = "https://127.0.0.1:8443/"
+	if isolated {
+		host = "dev--demo--web.example.com:8443"
+		check(base+"api?q=x", 200, "dev--demo--web.apps.internal /api?q=x")
+		check(base+"dev--demo/other", 200, "dev--demo--web.apps.internal /dev--demo/other")
+		host = "b7n4q2km5w3ty6xz.example.com"
+		check(base, 200, "b7n4q2km5w3ty6xz.apps.internal /")
+		host = "other.example.com"
+		check(base, 404, "")
+		host = "example.com"
+		check(base+"dev--demo--web/", 404, "")
+		if err := drain(ctx, time.Second); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	if mode != "gateway" {
 		const url = base + "dev--demo--web/api?q=x"
 		check(url, 200, "first dev--demo--web.apps.internal /api?q=x HTTP/1.1")
@@ -235,6 +263,16 @@ func checkEnvoy(t *testing.T, mode string) {
 	check(base+"dev--demo/web/index.html", 200, "dev--demo.apps.internal /web/index.html")
 	check(base+"b7n4q2km5w3ty6xz/status", 200, "b7n4q2km5w3ty6xz.apps.internal /status")
 	check(base+"dev--demo--api/status", 404, "")
+	check(base+"dev--demo--h2/", 404, "")
+	resp, err := client.Get("http://127.0.0.1:8081/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != 200 || !strings.Contains(string(data), `openshell_service_bridge_skipped_services{reason="http2_only"} 1`) {
+		t.Fatalf("missing skipped route metric: %s (%v)", data, err)
+	}
 	check(base+"dev--demo--missing/", 404, "")
 	check(base+"dev--demo--web2/", 404, "")
 	check(base+"dev--demo2/", 404, "")

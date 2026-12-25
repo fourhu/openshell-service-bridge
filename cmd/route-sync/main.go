@@ -19,6 +19,10 @@ import (
 )
 
 type config struct {
+	subdomains                                    bool
+	snapshotConcurrency                           int
+	drainTime                                     time.Duration
+	skipped                                       *skipMetrics
 	mode, supervisorDiscovery, supervisorCA       string
 	gateway, serverName, ca, cert, key, tokenFile string
 	publicHost, domain, output                    string
@@ -29,6 +33,9 @@ type config struct {
 
 func options() (config, error) {
 	var c config
+	flag.BoolVar(&c.subdomains, "subdomains", false, "use one host per service instead of path prefixes")
+	flag.IntVar(&c.snapshotConcurrency, "snapshot-concurrency", 4, "maximum concurrent snapshot requests per Pod")
+	flag.DurationVar(&c.drainTime, "drain", 0, "start graceful Envoy draining, wait and exit")
 	flag.StringVar(&c.mode, "routing-mode", "gateway", "application upstream: gateway or supervisor")
 	flag.StringVar(&c.supervisorDiscovery, "supervisor-discovery", "watch", "watch or snapshot")
 	flag.StringVar(&c.supervisorCA, "supervisor-ca", "/etc/supervisor/ca.crt", "Supervisor CA path inside Envoy")
@@ -47,11 +54,20 @@ func options() (config, error) {
 	flag.DurationVar(&c.maxStale, "max-stale", 2*time.Minute, "expire unavailable workspace routes after this duration")
 	flag.IntVar(&c.maxRoutes, "max-routes", 4096, "combined service limit across all workspaces")
 	flag.Parse()
+	if c.drainTime > 0 {
+		return c, nil
+	}
 	c.workspaces = strings.Split(*workspaces, ",")
 	return c, c.validate()
 }
 
 func (c config) validate() error {
+	if c.subdomains && len(c.publicHost) > 189 {
+		return errors.New("subdomain addressing requires a public host of at most 189 characters")
+	}
+	if c.snapshotConcurrency < 1 || c.snapshotConcurrency > 4 {
+		return errors.New("snapshot-concurrency must be 1 to 4")
+	}
 	switch c.mode {
 	case "gateway":
 	case "supervisor":
@@ -155,6 +171,7 @@ func adminDump(ctx context.Context, resource string, dst any) bool {
 }
 
 func run(ctx context.Context, c config) error {
+	c.skipped = &skipMetrics{}
 	updates := make(chan result)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -163,7 +180,7 @@ func run(ctx context.Context, c config) error {
 }
 
 func startDiscovery(ctx context.Context, c config, updates chan<- result) {
-	slots := make(chan struct{}, 4)
+	slots := make(chan struct{}, c.snapshotConcurrency)
 	for _, ws := range c.workspaces {
 		if c.mode == "supervisor" && c.supervisorDiscovery == "watch" {
 			go watch(ctx, c, ws, updates)
@@ -175,7 +192,12 @@ func startDiscovery(ctx context.Context, c config, updates chan<- result) {
 
 func reconcile(ctx context.Context, c config, updates <-chan result) error {
 	var ready readiness
-	server := &http.Server{Addr: ":8081", Handler: &ready, ReadHeaderTimeout: 3 * time.Second}
+	mux := http.NewServeMux()
+	mux.Handle("GET /ready", &ready)
+	if c.mode == "gateway" {
+		mux.Handle("GET /metrics", c.skipped)
+	}
+	server := &http.Server{Addr: ":8081", Handler: mux, ReadHeaderTimeout: 3 * time.Second}
 	failures := make(chan error, 1)
 	go func() { failures <- server.ListenAndServe() }()
 	defer server.Close()
@@ -200,7 +222,7 @@ func reconcile(ctx context.Context, c config, updates <-chan result) error {
 			}
 			expected.clusters = clusters
 		}
-		data, version, err := snapshot(c.publicHost, services)
+		data, version, err := snapshot(c.publicHost, services, c.subdomains)
 		if err != nil {
 			return err
 		}
@@ -237,7 +259,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	c, err := options()
-	if err == nil {
+	if c.drainTime > 0 {
+		err = drain(ctx, c.drainTime)
+	} else if err == nil {
 		err = run(ctx, c)
 	}
 	if err != nil {
