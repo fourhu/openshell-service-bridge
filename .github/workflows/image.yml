@@ -1,0 +1,73 @@
+name: Build image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish both architectures to joe4hu/openshell-service-bridge on Docker Hub
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      IMAGE: joe4hu/openshell-service-bridge
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - name: Check Go and Helm, then cross-compile route-sync
+        run: make test binaries
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Build Docker archives
+        id: build
+        run: |
+          tag="$IMAGE:dev-${GITHUB_SHA::12}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          for arch in amd64 arm64; do
+            docker buildx build --platform "linux/$arch" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --tag "$tag" --output "type=docker,dest=$RUNNER_TEMP/bridge-$arch.tar" .
+          done
+          docker load --input "$RUNNER_TEMP/bridge-amd64.tar"
+          docker run --rm "$tag" --version
+          docker run --rm --entrypoint /usr/local/bin/route-sync "$tag" --help
+          printf 'Built `%s` for linux/amd64 and linux/arm64.\n' "$tag" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Docker archives
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: openshell-service-bridge-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/bridge-amd64.tar
+            ${{ runner.temp }}/bridge-arm64.tar
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
+      - name: Publish multi-platform image to Docker Hub
+        if: inputs.publish && github.ref == 'refs/heads/main'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          if [[ -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_TOKEN" ]]; then
+            echo "::error::Configure DOCKERHUB_USERNAME and DOCKERHUB_TOKEN for this repository."
+            exit 1
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+          trap 'docker logout docker.io' EXIT
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$TAG" --push .
+          docker buildx imagetools inspect "$TAG"
+          printf 'Published `%s` to Docker Hub.\n' "$TAG" >> "$GITHUB_STEP_SUMMARY"

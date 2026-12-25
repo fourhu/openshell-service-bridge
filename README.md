@@ -136,6 +136,13 @@ If your existing entry point requires visitor certificates, configure `visitorCA
 
 ## Build and test
 
+### GitHub Actions
+
+The [Build image workflow](.github/workflows/image.yml) runs Go and Helm checks and builds Linux amd64 and arm64 images on pushes to `main` and manual runs. Download and extract the workflow artifact within seven days, then load the archive for your platform with `docker load -i bridge-amd64.tar` or `docker load -i bridge-arm64.tar`.
+
+Both archives use `joe4hu/openshell-service-bridge:dev-<first 12 characters of the commit SHA>`. To publish the multi-platform tag to Docker Hub, configure the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets, run the workflow manually on `main`, and select **publish**.
+
+### Local builds
 
 Install Go 1.26.12 or later, Helm 3, Make, and Docker with BuildKit. The integration test also needs a local `envoy` executable and free ports 8081, 8443, and 9901.
 
