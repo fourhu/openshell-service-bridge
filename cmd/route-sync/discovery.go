@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from OpenShell service-router-envoy v0.1.14 discovery.rs.
-// Use paginated Gateway RPCs instead of Supervisor discovery streams.
+// Share discovery credentials across both routing modes.
 
 package main
 
@@ -10,9 +10,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"io"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -23,8 +22,10 @@ import (
 	model "github.com/ai-openshell/sdk-go/proto/datamodelv1"
 	pb "github.com/ai-openshell/sdk-go/proto/openshellv1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 var label = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
@@ -62,7 +63,13 @@ func dialGateway(cfg config) (*grpc.ClientConn, error) {
 }
 
 type endpoint struct{ workspace, sandbox, service string }
-type routes map[endpoint]string
+type route struct {
+	host         string
+	address      netip.AddrPort // Only set for an installed Supervisor route.
+	installation string
+	expires      time.Time
+}
+type routes map[endpoint]route
 
 func gatewayHost(raw, domain string) (string, error) {
 	u, err := url.Parse(raw)
@@ -79,7 +86,7 @@ func gatewayHost(raw, domain string) (string, error) {
 	return host, nil
 }
 
-func collect(ctx context.Context, client pb.OpenShellClient, workspace, domain, tokenFile string, limit int) (routes, error) {
+func authenticated(ctx context.Context, tokenFile string) (context.Context, error) {
 	if tokenFile != "" {
 		data, err := readCredential(tokenFile)
 		if err != nil {
@@ -91,8 +98,20 @@ func collect(ctx context.Context, client pb.OpenShellClient, workspace, domain, 
 		}
 		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
 	}
+	return ctx, nil
+}
+
+func scope(workspace string) *model.WorkspaceSelector {
+	return &model.WorkspaceSelector{Selection: &model.WorkspaceSelector_Workspace{Workspace: workspace}}
+}
+
+func collect(ctx context.Context, client pb.OpenShellClient, workspace, domain, tokenFile string, limit int) (routes, error) {
+	ctx, err := authenticated(ctx, tokenFile)
+	if err != nil {
+		return nil, err
+	}
 	req := &pb.ListServicesRequest{
-		WorkspaceScope: &model.WorkspaceSelector{Selection: &model.WorkspaceSelector_Workspace{Workspace: workspace}},
+		WorkspaceScope: scope(workspace),
 		PageSize:       500,
 	}
 	found := make(routes)
@@ -126,7 +145,7 @@ func collect(ctx context.Context, client pb.OpenShellClient, workspace, domain, 
 			if _, duplicate := found[key]; duplicate {
 				return nil, errors.New("duplicate endpoint in paginated result")
 			}
-			found[key] = host
+			found[key] = route{host: host}
 		}
 		token := page.NextPageToken
 		if token == "" {
@@ -201,7 +220,7 @@ func readIdentity(cert, key string) (tls.Certificate, error) {
 	return pair, nil
 }
 
-func poll(ctx context.Context, c config, workspace string, updates chan<- result) {
+func poll(ctx context.Context, c config, workspace string, updates chan<- result, slots chan struct{}) {
 	var conn *grpc.ClientConn
 	var renew time.Time
 	defer func() {
@@ -223,7 +242,11 @@ func poll(ctx context.Context, c config, workspace string, updates chan<- result
 		var services routes
 		if err == nil {
 			request, cancel := context.WithTimeout(ctx, c.timeout)
-			services, err = collect(request, pb.NewOpenShellClient(conn), workspace, c.domain, c.tokenFile, c.maxRoutes)
+			if c.mode == "supervisor" {
+				services, err = getSnapshot(request, pb.NewServiceDiscoveryClient(conn), workspace, c, slots)
+			} else {
+				services, err = collect(request, pb.NewOpenShellClient(conn), workspace, c.domain, c.tokenFile, c.maxRoutes)
+			}
 			cancel()
 		}
 		select {

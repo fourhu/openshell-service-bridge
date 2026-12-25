@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 )
 
 type config struct {
+	mode, supervisorDiscovery, supervisorCA       string
 	gateway, serverName, ca, cert, key, tokenFile string
 	publicHost, domain, output                    string
 	workspaces                                    []string
@@ -27,6 +29,9 @@ type config struct {
 
 func options() (config, error) {
 	var c config
+	flag.StringVar(&c.mode, "routing-mode", "gateway", "application upstream: gateway or supervisor")
+	flag.StringVar(&c.supervisorDiscovery, "supervisor-discovery", "watch", "watch or snapshot")
+	flag.StringVar(&c.supervisorCA, "supervisor-ca", "/etc/supervisor/ca.crt", "Supervisor CA path inside Envoy")
 	flag.StringVar(&c.gateway, "gateway", "", "Gateway gRPC host:port")
 	flag.StringVar(&c.serverName, "server-name", "", "Gateway TLS server name")
 	flag.StringVar(&c.ca, "ca", "/etc/gateway/ca.crt", "Gateway CA bundle")
@@ -34,7 +39,7 @@ func options() (config, error) {
 	flag.StringVar(&c.key, "key", "", "discovery TLS client key")
 	flag.StringVar(&c.tokenFile, "token-file", "", "rotating discovery bearer token file")
 	flag.StringVar(&c.publicHost, "public-host", "", "application DNS name")
-	flag.StringVar(&c.domain, "service-domain", "", "Gateway service hostname suffix")
+	flag.StringVar(&c.domain, "service-domain", "", "service hostname suffix")
 	workspaces := flag.String("workspaces", "", "comma separated workspace names")
 	flag.StringVar(&c.output, "output", "/routes/routes.json", "file RDS destination")
 	flag.DurationVar(&c.interval, "interval", 10*time.Second, "poll period")
@@ -47,6 +52,18 @@ func options() (config, error) {
 }
 
 func (c config) validate() error {
+	switch c.mode {
+	case "gateway":
+	case "supervisor":
+		if c.supervisorCA == "" || (c.supervisorDiscovery != "watch" && c.supervisorDiscovery != "snapshot") {
+			return errors.New("supervisor requires a CA and watch or snapshot discovery")
+		}
+		if c.supervisorDiscovery == "watch" && len(c.workspaces) > 4 {
+			return errors.New("OpenShell v0.1.11 permits four watches per principal; use snapshot discovery for more workspaces")
+		}
+	default:
+		return errors.New("routing-mode must be gateway or supervisor")
+	}
 	host, port, err := net.SplitHostPort(c.gateway)
 	if err != nil || host == "" || port == "" {
 		return errors.New("gateway must be host:port")
@@ -73,7 +90,13 @@ func (c config) validate() error {
 	return nil
 }
 
-type readiness struct{ version atomic.Pointer[string] }
+type expectedConfig struct {
+	rds      string
+	clusters map[string]bool
+}
+type readiness struct {
+	version atomic.Pointer[expectedConfig]
+}
 
 func (ready *readiness) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	version := ready.version.Load()
@@ -85,10 +108,40 @@ func (ready *readiness) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 // The admin listener is bound to loopback. Expose only a boolean to kubelet.
-func envoyLoaded(ctx context.Context, version string) bool {
+func envoyLoaded(ctx context.Context, version expectedConfig) bool {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	const url = "http://127.0.0.1:9901/config_dump?resource=dynamic_route_configs&mask=version_info"
+	var dump struct {
+		Configs []struct {
+			Version string `json:"version_info"`
+		} `json:"configs"`
+	}
+	if !adminDump(ctx, "dynamic_route_configs&mask=version_info", &dump) || len(dump.Configs) != 1 || dump.Configs[0].Version != version.rds {
+		return false
+	}
+	if version.clusters == nil {
+		return true
+	}
+	var active struct {
+		Configs []struct {
+			Cluster struct {
+				Name string `json:"name"`
+			} `json:"cluster"`
+		} `json:"configs"`
+	}
+	if !adminDump(ctx, "dynamic_active_clusters&mask=cluster.name", &active) || len(active.Configs) != len(version.clusters) {
+		return false
+	}
+	for _, entry := range active.Configs {
+		if !version.clusters[entry.Cluster.Name] {
+			return false
+		}
+	}
+	return true
+}
+
+func adminDump(ctx context.Context, resource string, dst any) bool {
+	url := "http://127.0.0.1:9901/config_dump?resource=" + resource
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return false
@@ -98,24 +151,29 @@ func envoyLoaded(ctx context.Context, version string) bool {
 		return false
 	}
 	defer resp.Body.Close()
-	var dump struct {
-		Configs []struct {
-			Version string `json:"version_info"`
-		} `json:"configs"`
-	}
-	if resp.StatusCode != 200 || json.NewDecoder(resp.Body).Decode(&dump) != nil {
-		return false
-	}
-	return len(dump.Configs) == 1 && dump.Configs[0].Version == version
+	return resp.StatusCode == 200 && json.NewDecoder(resp.Body).Decode(dst) == nil
 }
 
 func run(ctx context.Context, c config) error {
 	updates := make(chan result)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	startDiscovery(ctx, c, updates)
+	return reconcile(ctx, c, updates)
+}
+
+func startDiscovery(ctx context.Context, c config, updates chan<- result) {
+	slots := make(chan struct{}, 4)
 	for _, ws := range c.workspaces {
-		go poll(ctx, c, ws, updates)
+		if c.mode == "supervisor" && c.supervisorDiscovery == "watch" {
+			go watch(ctx, c, ws, updates)
+		} else {
+			go poll(ctx, c, ws, updates, slots)
+		}
 	}
+}
+
+func reconcile(ctx context.Context, c config, updates <-chan result) error {
 	var ready readiness
 	server := &http.Server{Addr: ":8081", Handler: &ready, ReadHeaderTimeout: 3 * time.Second}
 	failures := make(chan error, 1)
@@ -123,11 +181,25 @@ func run(ctx context.Context, c config) error {
 	defer server.Close()
 
 	states := registry{}
-	var lastVersion string
+	var lastVersion, lastCDS string
 
 	// Overwrite emptyDir state left by a previous container before serving traffic.
 	for {
 		services, next := states.current(time.Now())
+		var expected expectedConfig
+		if c.mode == "supervisor" {
+			cds, version, clusters, err := clusterSnapshot(services, c.supervisorCA)
+			if err != nil {
+				return err
+			}
+			if version != lastCDS {
+				if err := publish(filepath.Join(filepath.Dir(c.output), "clusters.json"), cds); err != nil {
+					return err
+				}
+				lastCDS = version
+			}
+			expected.clusters = clusters
+		}
 		data, version, err := snapshot(c.publicHost, services)
 		if err != nil {
 			return err
@@ -140,7 +212,8 @@ func run(ctx context.Context, c config) error {
 			lastVersion = version
 		}
 		if states.ready(len(c.workspaces)) {
-			ready.version.Store(&version)
+			expected.rds = version
+			ready.version.Store(&expected)
 		} else {
 			ready.version.Store(nil)
 		}

@@ -4,14 +4,19 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +30,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type testGateway struct {
@@ -55,9 +61,17 @@ func (g *testGateway) ListServices(ctx context.Context, req *pb.ListServicesRequ
 }
 
 func TestEnvoy(t *testing.T) {
+	for _, mode := range []string{"gateway", "watch", "snapshot"} {
+		t.Run(mode, func(t *testing.T) { checkEnvoy(t, mode) })
+	}
+}
+
+func checkEnvoy(t *testing.T, mode string) {
 	gateway := &testGateway{}
 	rpc := grpc.NewServer()
 	pb.RegisterOpenShellServer(rpc, gateway)
+	direct := &testDiscovery{changed: make(chan struct{}, 1)}
+	pb.RegisterServiceDiscoveryServer(rpc, direct)
 	defer rpc.Stop()
 	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor == 2 {
@@ -89,15 +103,36 @@ func TestEnvoy(t *testing.T) {
 	write("tls.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))
 	cert := write("tls.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]}))
 	address := upstream.Listener.Addr().String()
-	cfg := config{gateway: address, serverName: "example.com", ca: cert, tokenFile: write("token", []byte("fixture")),
+	cfg := config{mode: "gateway", gateway: address, serverName: "example.com", ca: cert, tokenFile: write("token", []byte("fixture")),
 		publicHost: "example.com", domain: "apps.internal", workspaces: []string{"dev"},
 		interval: 150 * time.Millisecond, timeout: time.Second, maxRoutes: 4096, maxStale: 5 * time.Second, output: filepath.Join(dir, "routes.json")}
+	settings := "gateway.host=127.0.0.1,gateway.serverName=example.com"
+	if mode != "gateway" {
+		cfg.mode = "supervisor"
+		cfg.supervisorDiscovery = mode
+		pair := listenerCertificate(t)
+		cfg.supervisorCA = write("listener.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]}))
+		direct.port.Store(startListener(t, pair, "first"))
+		settings += ",routing.mode=supervisor,supervisor.caSecret=app-ca,supervisor.serviceDomain=apps.internal,supervisor.discovery.mode=" + mode
+		direct.nextPort = startListener(t, pair, "second")
+	}
 	if err := cfg.validate(); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, cfg) }()
+	go func() {
+		if mode == "gateway" {
+			done <- run(ctx, cfg)
+			return
+		}
+		// Keep both mock listeners bound to loopback. Substitute only the test
+		// Pod IP after the production discovery and validation steps.
+		raw, local := make(chan result), make(chan result)
+		startDiscovery(ctx, cfg, raw)
+		go localize(ctx, raw, local)
+		done <- reconcile(ctx, cfg, local)
+	}()
 	defer func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -110,7 +145,7 @@ func TestEnvoy(t *testing.T) {
 		t.Fatal(err)
 	}
 	chart, err := exec.Command("helm", "template", "test", "../../charts/openshell-service-bridge",
-		"--show-only", "templates/configmap.yaml", "--set", "gateway.host=127.0.0.1,gateway.serverName=example.com,gateway.port="+port).CombinedOutput()
+		"--show-only", "templates/configmap.yaml", "--set", settings+",gateway.port="+port).CombinedOutput()
 	if err != nil {
 		t.Fatalf("helm: %v %s", err, chart)
 	}
@@ -119,7 +154,7 @@ func TestEnvoy(t *testing.T) {
 		t.Fatal("missing bootstrap")
 	}
 	bootstrap = strings.NewReplacer("/etc/apps/", dir+"/", "/etc/gateway/ca.crt", cert,
-		"/routes/routes.json", cfg.output, "0.0.0.0", "127.0.0.1").Replace(bootstrap)
+		"/routes/", dir+"/", "0.0.0.0", "127.0.0.1").Replace(bootstrap)
 	// Like the Pod entrypoint, wait for the first atomic RDS publication.
 	startupDeadline := time.Now().Add(3 * time.Second)
 	for {
@@ -168,6 +203,32 @@ func TestEnvoy(t *testing.T) {
 		t.Fatalf("%s got %s, want %d %q", url, got, want, body)
 	}
 	const base = "https://127.0.0.1:8443/"
+	if mode != "gateway" {
+		const url = base + "dev--demo--web/api?q=x"
+		check(url, 200, "first dev--demo--web.apps.internal /api?q=x HTTP/1.1")
+		check("http://127.0.0.1:8081/ready", 200, "")
+		check(base+"dev--demo/", 404, "")
+		client.CloseIdleConnections()
+		transport := client.Transport.(*http.Transport).Clone()
+		transport.ForceAttemptHTTP2 = true
+		client.Transport = transport
+		defer transport.CloseIdleConnections()
+		direct.replace(direct.nextPort)
+		check(url, 200, "second dev--demo--web.apps.internal /api?q=x HTTP/2.0")
+		if mode == "watch" {
+			// The replacement arrived on a new stream. No subsequent event
+			// withdraws it. Its own lease must remove the route.
+			check(url, 404, "")
+			if direct.port.Load() == 0 || direct.streams.Load() != 2 {
+				t.Fatal("expected a stalled second watch")
+			}
+		} else {
+			direct.replace(0)
+		}
+		check(url, 404, "")
+		check("http://127.0.0.1:8081/ready", 200, "")
+		return
+	}
 	check(base+"dev--demo--web/api?q=x", 200, "dev--demo--web.apps.internal /api?q=x")
 	check("http://127.0.0.1:8081/ready", 200, "")
 	check(base+"dev--demo/", 200, "dev--demo.apps.internal /")
@@ -183,4 +244,121 @@ func TestEnvoy(t *testing.T) {
 	check(base+"b7n4q2km5w3ty6xz/", 404, "")
 	check(base+"dev--demo/ok", 200, "dev--demo.apps.internal /ok")
 	check("http://127.0.0.1:8081/ready", 200, "")
+}
+
+type testDiscovery struct {
+	pb.UnimplementedServiceDiscoveryServer
+	streams  atomic.Uint32
+	port     atomic.Uint32
+	nextPort uint32
+	changed  chan struct{}
+}
+
+func (d *testDiscovery) replace(port uint32) {
+	d.port.Store(port)
+	select {
+	case d.changed <- struct{}{}:
+	default:
+	}
+}
+
+func (d *testDiscovery) view(ctx context.Context, workspace string) (*pb.ServiceRouteSnapshot, error) {
+	if workspace != "dev" || strings.Join(metadata.ValueFromIncomingContext(ctx, "authorization"), "") != "Bearer fixture" {
+		return nil, status.Error(codes.PermissionDenied, "unexpected discovery request")
+	}
+	port := d.port.Load()
+	view := &pb.ServiceRouteSnapshot{Revision: fmt.Sprint(port)}
+	if port != 0 {
+		view.Routes = []*pb.DiscoveredServiceRoute{{
+			Workspace: "dev", Sandbox: "demo", Name: "web", Hostname: "dev--demo--web.apps.internal",
+			Endpoint:            &pb.ServiceRouteEndpoint{Host: "10.0.0.7", Port: port},
+			InstallationVersion: fmt.Sprint(port), DeclarationRevision: 1, ExpiresAt: timestamppb.New(time.Now().Add(20 * time.Second)),
+		}}
+	}
+	return view, nil
+}
+
+func (d *testDiscovery) GetServiceRouteSnapshot(ctx context.Context, req *pb.GetServiceRouteSnapshotRequest) (*pb.GetServiceRouteSnapshotResponse, error) {
+	view, err := d.view(ctx, req.WorkspaceScope.GetWorkspace())
+	if err != nil {
+		return nil, err
+	}
+	return &pb.GetServiceRouteSnapshotResponse{Snapshot: view}, nil
+}
+
+func (d *testDiscovery) WatchServiceRoutes(req *pb.WatchServiceRoutesRequest, stream grpc.ServerStreamingServer[pb.WatchServiceRoutesResponse]) error {
+	n := d.streams.Add(1)
+	for {
+		view, err := d.view(stream.Context(), req.WorkspaceScope.GetWorkspace())
+		if err != nil {
+			return err
+		}
+		if n == 2 {
+			view.Routes[0].ExpiresAt = timestamppb.New(time.Now().Add(2 * time.Second))
+		}
+		if err := stream.Send(&pb.WatchServiceRoutesResponse{Snapshot: view}); err != nil {
+			return err
+		}
+		select {
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		case <-d.changed:
+			if n == 1 {
+				return nil
+			}
+		}
+	}
+}
+
+func localize(ctx context.Context, raw <-chan result, local chan<- result) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case view := <-raw:
+			for k, v := range view.services {
+				if v.address.Addr() == netip.MustParseAddr("10.0.0.7") {
+					v.address = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), v.address.Port())
+					view.services[k] = v
+				}
+			}
+			select {
+			case local <- view:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func listenerCertificate(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"*.apps.internal"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+func startListener(t *testing.T, pair tls.Certificate, name string) uint32 {
+	t.Helper()
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS.ServerName != r.Host || r.Header.Get("Authorization") != "" {
+			w.WriteHeader(http.StatusMisdirectedRequest)
+			return
+		}
+		fmt.Fprintf(w, "%s %s %s %s", name, r.Host, r.RequestURI, r.Proto)
+	}))
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{pair}}
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return uint32(server.Listener.Addr().(*net.TCPAddr).Port)
 }

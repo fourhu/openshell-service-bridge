@@ -51,7 +51,7 @@ func TestCollect(t *testing.T) {
 	named := service("web", "xyz234")
 	page := &pb.ListServicesResponse{Services: []*pb.ServiceEndpointResponse{named, direct}}
 	got, err := collect(t.Context(), pages{second: page}, "dev", "apps.internal", "", 4096)
-	want := routes{{"dev", "demo", ""}: "default.apps.internal", {"dev", "demo", "web"}: "xyz234.apps.internal"}
+	want := routes{{"dev", "demo", ""}: {host: "default.apps.internal"}, {"dev", "demo", "web"}: {host: "xyz234.apps.internal"}}
 	if err != nil || !maps.Equal(got, want) {
 		t.Fatalf("got %v: %v", got, err)
 	}
@@ -81,8 +81,8 @@ func TestRejectPartialResults(t *testing.T) {
 func TestIndependentExpiry(t *testing.T) {
 	now := time.Now()
 	r := registry{}
-	dev := routes{{"dev", "demo", ""}: "dev.apps.internal"}
-	prod := routes{{"prod", "demo", ""}: "prod.apps.internal"}
+	dev := routes{{"dev", "demo", ""}: {host: "dev.apps.internal"}}
+	prod := routes{{"prod", "demo", ""}: {host: "prod.apps.internal"}}
 	r.update(result{"dev", dev, nil}, now, time.Minute, 4096)
 	r.update(result{"prod", prod, nil}, now.Add(30*time.Second), time.Minute, 4096)
 	r.update(result{"dev", nil, context.DeadlineExceeded}, now.Add(40*time.Second), time.Minute, 4096)
@@ -100,9 +100,9 @@ func TestIndependentExpiry(t *testing.T) {
 
 func TestGatewayLabelsInSnapshot(t *testing.T) {
 	services := routes{
-		{"dev", "demo", ""}:     "dev--demo.apps.internal",
-		{"dev", "demo", "web"}:  "dev--demo--web.apps.internal",
-		{"prod", "demo", "api"}: "b7n4q2km5w3ty6xz.apps.internal",
+		{"dev", "demo", ""}:     {host: "dev--demo.apps.internal"},
+		{"dev", "demo", "web"}:  {host: "dev--demo--web.apps.internal"},
+		{"prod", "demo", "api"}: {host: "b7n4q2km5w3ty6xz.apps.internal"},
 	}
 	data, _, err := snapshot("apps.example.com", services)
 	if err != nil {
@@ -157,7 +157,7 @@ func TestNoRewrite(t *testing.T) {
 func TestScopedReadiness(t *testing.T) {
 	now := time.Now()
 	r := registry{}
-	dev := routes{{"dev", "demo", ""}: "dev.apps.internal"}
+	dev := routes{{"dev", "demo", ""}: {host: "dev.apps.internal"}}
 	r.update(result{"dev", dev, nil}, now, time.Minute, 2)
 	if r.ready(2) {
 		t.Fatal("second workspace not yet initialized")
@@ -172,11 +172,11 @@ func TestScopedReadiness(t *testing.T) {
 			t.Fatalf("healthy workspace unavailable after %s", code)
 		}
 	}
-	r.update(result{"prod", routes{{"prod", "demo", ""}: "dev.apps.internal"}, nil}, now, time.Minute, 2)
+	r.update(result{"prod", routes{{"prod", "demo", ""}: {host: "dev.apps.internal"}}, nil}, now, time.Minute, 2)
 	if got, _ := r.current(now); !maps.Equal(got, dev) {
 		t.Fatal(got)
 	}
-	prod := routes{{"prod", "demo", ""}: "prod.apps.internal"}
+	prod := routes{{"prod", "demo", ""}: {host: "prod.apps.internal"}}
 	r.update(result{"prod", prod, nil}, now, time.Minute, 1)
 	if got, _ := r.current(now); !maps.Equal(got, dev) {
 		t.Fatal(got)

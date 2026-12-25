@@ -1,13 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from OpenShell service-router-envoy v0.1.14 cache.rs and discovery.rs.
-// Replace scoped ListServices views and expire them locally for HTTP RDS.
+// Replace workspace views and track individual Supervisor leases.
 
 package main
 
 import (
 	"log/slog"
-	"maps"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -43,18 +42,18 @@ func (r registry) validate(change result, limit int) error {
 		if workspace == change.workspace {
 			continue
 		}
-		for _, host := range state.services {
-			hosts[host] = true
+		for _, target := range state.services {
+			hosts[target.host] = true
 		}
 	}
 	if len(hosts)+len(change.services) > limit {
 		return status.Error(codes.DataLoss, "combined route limit exceeded")
 	}
-	for _, host := range change.services {
-		if hosts[host] {
+	for _, target := range change.services {
+		if hosts[target.host] {
 			return status.Error(codes.DataLoss, "duplicate service hostname")
 		}
-		hosts[host] = true
+		hosts[target.host] = true
 	}
 	return nil
 }
@@ -90,7 +89,18 @@ func (r registry) current(now time.Time) (routes, time.Time) {
 		if next.IsZero() || state.expires.Before(next) {
 			next = state.expires
 		}
-		maps.Copy(active, state.services)
+		for key, target := range state.services {
+			if !target.expires.IsZero() {
+				if !now.Before(target.expires) {
+					delete(state.services, key)
+					continue
+				}
+				if target.expires.Before(next) {
+					next = target.expires
+				}
+			}
+			active[key] = target
+		}
 	}
 	return active, next
 }

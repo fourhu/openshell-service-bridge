@@ -43,6 +43,15 @@ jobs:
           docker run --rm "$tag" --version
           docker run --rm --entrypoint /usr/local/bin/route-sync "$tag" --help
           printf 'Built `%s` for linux/amd64 and linux/arm64.\n' "$tag" >> "$GITHUB_STEP_SUMMARY"
+      - name: Test both routing modes with the packaged Envoy binary
+        env:
+          TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          container=$(docker create "$TAG")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir -p "$RUNNER_TEMP/bridge-bin"
+          docker cp -L "$container:/usr/local/bin/envoy" "$RUNNER_TEMP/bridge-bin/envoy"
+          PATH="$RUNNER_TEMP/bridge-bin:$PATH" make integration
       - name: Upload Docker archives
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

@@ -10,7 +10,9 @@
     "visitorCASecret",
     "workspaces",
     "gateway",
-    "discovery"
+    "discovery",
+    "routing",
+    "supervisor"
   ],
   "properties": {
     "replicas": {
@@ -114,6 +116,55 @@
         "maxStale": {
           "type": "string",
           "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+        }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "gateway",
+            "supervisor"
+          ]
+        }
+      }
+    },
+    "supervisor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "serviceDomain",
+        "caSecret",
+        "discovery"
+      ],
+      "properties": {
+        "serviceDomain": {
+          "type": "string"
+        },
+        "caSecret": {
+          "type": "string"
+        },
+        "discovery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "watch",
+                "snapshot"
+              ]
+            }
+          }
         }
       }
     }

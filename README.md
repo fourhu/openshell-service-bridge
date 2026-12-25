@@ -1,8 +1,15 @@
 # OpenShell Service Bridge
 
-OpenShell Service Bridge gives each tenant one HTTPS hostname for all services published with `openshell service expose`. It uses the Gateway's service hostname label as the first URL path segment. You can add a service without adding a public DNS record or issuing a new public certificate.
+OpenShell Service Bridge gives each tenant one HTTPS hostname for all services published with `openshell service expose`. It uses OpenShell's service hostname label as the first URL path segment. You can add a service without adding a public DNS record or issuing a new public certificate.
 
-The bridge targets **OpenShell v0.1.11** on Kubernetes and forwards application traffic through the existing OpenShell Gateway.
+The bridge targets **OpenShell v0.1.11** on Kubernetes. Choose one upstream per deployment. Both modes use the same image and public path format.
+
+| `routing.mode` | Application traffic | Discovery on the Gateway |
+|---|---|---|
+| `gateway` (default) | Envoy → Gateway → Supervisor | Paginated `ListServices` |
+| `supervisor` | Envoy → Supervisor app listener | `WatchServiceRoutes` or `GetServiceRouteSnapshot` |
+
+Use Gateway mode with an existing Gateway ingress. Choose Supervisor mode to keep application traffic off the Gateway or reach HTTP/2 backends. The bridge never switches modes automatically.
 
 ## Publish a service
 
@@ -14,9 +21,9 @@ openshell service expose sandbox1 8080 web --workspace dev
 
 With OpenShell's default naming policy, open `https://apps.example.com/dev--sandbox1--web/` after the bridge syncs. The CLI still prints the native OpenShell URL.
 
-To generate links, read `gateway_url` from `ListServices`. Take the DNS label before the configured `gateway.serviceDomain` and use it unchanged under the public hostname. This also works when the Gateway uses hashed names.
+To generate links, use the first DNS label from `ListServices.gateway_url` in Gateway mode or `DiscoveredServiceRoute.hostname` in Supervisor mode. Keep it unchanged, including hashed labels.
 
-| Gateway hostname | Bridge path |
+| Service hostname | Bridge path |
 |---|---|
 | `dev--sandbox1.apps.internal` | `/dev--sandbox1/` |
 | `dev--sandbox1--web.apps.internal` | `/dev--sandbox1--web/` |
@@ -42,24 +49,27 @@ Configure the application's external base URL to include its path prefix if it u
 flowchart TB
     CLI["OpenShell CLI"] -->|"Publish or delete a service"| G["Tenant Gateway"]
     subgraph P["Service Bridge Pod"]
-        R["route-sync"] -->|"Atomic replacement"| F["RDS file on emptyDir"]
+        R["route-sync"] -->|"Atomic file updates"| F["RDS and optional CDS on emptyDir"]
         F -->|"Route updates"| E["Envoy"]
     end
-    R -.->|"ListServices over gRPC"| G
+    R -.->|"ListServices or ServiceDiscovery over gRPC"| G
     U["Browser"] -->|"HTTPS request"| E
-    E -->|"TLS with rewritten Host and path"| G
+    E -->|"Gateway mode"| G
     G -->|"Relay"| S["Supervisor"]
+    E -->|"Supervisor mode, TLS with service SNI"| S
     S --> A["Sandbox application"]
 ```
 
-Each Pod runs two containers from the same image.
+Each Pod runs route-sync and Envoy. Route-sync uses the OpenShell Go SDK to discover services in each configured workspace and writes route discovery service (RDS) files. Envoy terminates public HTTPS, strips the path prefix, and sets HTTP `Host` or `:authority` to the service hostname.
 
-- **route-sync** uses the official OpenShell Go SDK's protobuf client to fetch every page of `ListServices` for each configured workspace. It takes the hostname from `gateway_url`, including hashed hostnames. It skips services with domain routing disabled, a missing Gateway URL, or an HTTP/2-only backend.
-- **Envoy** terminates TLS, matches the request path, strips the service prefix, and sets the HTTP `Host` header to the service hostname. Helm fixes the upstream address, port, and TLS identity. Cluster DNS only needs to resolve the Gateway Service.
+- **Gateway mode** uses a fixed upstream address and TLS server name. The bridge skips services with domain routing disabled, a missing Gateway URL, or an HTTP/2-only backend.
+- **Supervisor mode** publishes a cluster discovery service (CDS) file with one TLS cluster per installed service. Envoy connects to the discovered Supervisor IP and app port, sends the service hostname as SNI and verifies the certificate against that hostname. The client must use HTTP/2 for HTTP/2 backends and HTTP/1.1 for WebSocket upgrades.
 
 ## Deploy on Kubernetes
 
-### 1. Enable Gateway service routing
+### 1. Configure the OpenShell upstream
+
+#### Gateway mode
 
 Enable TLS on the Gateway and set the following values in the **OpenShell Gateway** chart. Check an existing service's `gateway_url` to identify the service domain suffix. For example, `https://dev--sandbox1--web.apps.internal:8080/` uses `apps.internal`. [OpenShell v0.1.11 service routing](https://github.com/ai-openshell/openshell/blob/v0.1.11/docs/how-it-works/gateways/configuration.mdx#L620-L665)
 
@@ -69,17 +79,34 @@ gatewayConfig:
     enable_gateway_service_routing: true
 ```
 
+#### Supervisor mode
+
+Enable the [Supervisor app listener](https://github.com/ai-openshell/openshell/blob/v0.1.11/docs/how-it-works/gateways/configuration.mdx#L2354-L2488) in OpenShell. Gateway service routing is optional for this path.
+
+```toml
+[openshell.supervisor.app_listener]
+enabled = true
+port = 9443
+base_url = "https://services.internal"
+
+[openshell.drivers.kubernetes.sandbox_runtime.app_listener]
+tls_secret_name = "openshell-app-tls"
+```
+
+Install the `openshell-app-tls` TLS Secret for `*.services.internal` in each Supervisor namespace. Keep its private key there. Allow the bridge to reach the listener port through NetworkPolicy. Upgrade the Gateway, driver and Supervisors together and replace older dedicated sandbox Pods. Keep clocks synchronized for lease expiry.
+
 ### 2. Configure credentials
 
-Create the following Secrets in the bridge namespace. Grant the discovery identity permission to call `ListServices` in each configured workspace. The RPC requires the `sandbox:read` scope and at least the workspace user role. [ListServices authorization](https://github.com/ai-openshell/openshell/blob/v0.1.11/proto/openshell.proto#L261-L267)
+Create the following Secrets in the bridge namespace. Grant the discovery identity permission to call the selected discovery RPC in each configured workspace. All three RPCs require the `sandbox:read` scope and at least the workspace user role. [ListServices authorization](https://github.com/ai-openshell/openshell/blob/v0.1.11/proto/openshell.proto#L261-L267)
 
 | Helm value | Secret keys | Purpose |
 |---|---|---|
 | `tlsSecret` | `tls.crt`, `tls.key` | Serve HTTPS for the public application hostname |
-| `gateway.caSecret` | `ca.crt` | Verify the Gateway certificate in both containers |
+| `gateway.caSecret` | `ca.crt` | Verify the Gateway for discovery and Gateway relay |
 | `discovery.clientSecret` | `tls.crt`, `tls.key` | Authenticate route-sync to the Gateway with a client certificate |
 | `discovery.tokenSecret` | `token` | Authenticate route-sync with a raw bearer token, without the `Bearer ` prefix |
 | `gateway.clientSecret` | `tls.crt`, `tls.key` | Authenticate Envoy to the Gateway when it requires a client certificate |
+| `supervisor.caSecret` | `ca.crt` | Verify Supervisor app certificates in direct mode |
 | `visitorCASecret` | `ca.crt` | Require visitors to present a client certificate signed by a trusted CA |
 
 Provide a discovery certificate, a token, or both. For token-only discovery, set `discovery.clientSecret: ""` and specify `discovery.tokenSecret`. Only route-sync mounts discovery credentials.
@@ -89,7 +116,7 @@ Provide a discovery certificate, a token, or both. For token-only discovery, set
 Save the example below as `tenant.yaml`. Set `image` to a [build of this revision](#build-and-test) available to your cluster. The example uses the local build tag. Replace the hostnames, workspaces, and Secret names with your deployment values. The Gateway certificate must cover `gateway.serverName` in its DNS subject alternative names. Both containers use the same Gateway TLS port. The example assumes the Gateway requires a client certificate from Envoy.
 
 ```yaml
-image: openshell-service-bridge:0.1.0
+image: openshell-service-bridge:0.2.0
 publicHost: apps.example.com
 workspaces: [dev, prod]
 tlsSecret: apps-tls
@@ -103,6 +130,20 @@ gateway:
 discovery:
   clientSecret: discovery-client
 ```
+
+For direct routing, add the following to `tenant.yaml`. Set the domain to the host from the listener's `base_url`. Keep the Gateway connection and discovery credentials. Envoy ignores `gateway.clientSecret` and `gateway.serviceDomain` in this mode.
+
+```yaml
+routing:
+  mode: supervisor
+supervisor:
+  serviceDomain: services.internal
+  caSecret: supervisor-app-ca
+  discovery:
+    mode: watch
+```
+
+Watch opens one stream per workspace per replica. OpenShell v0.1.11 allows four concurrent streams per principal on each Gateway process. Include overlapping Pods during a rollout in that count. For larger deployments, set `supervisor.discovery.mode: snapshot` and choose a `discovery.interval` shorter than the remaining leases, for example `5s`. A snapshot poll fetches a complete view of one workspace, with up to four requests in flight per Pod.
 
 Run these commands from the repository root.
 
@@ -136,17 +177,18 @@ If your existing entry point requires visitor certificates, configure `visitorCA
 
 ## Route lifecycle
 
-- **Discovery.** Each replica independently polls 1–64 workspaces. The default polling interval is 10 seconds, with an 8-second deadline for all pages of a workspace. A complete empty result removes that workspace's routes. The default limit of 4,096 applies to the combined routes and to the records read in a single workspace.
+- **Discovery.** Each replica independently watches up to four workspaces or polls 1–64. The default polling interval is 10 seconds, with an 8-second deadline for all pages of a workspace. A complete empty result removes that workspace's routes. The default limit of 4,096 applies to the combined routes and to the records read in a single workspace.
+- **Supervisor leases.** Each stream starts with a complete view. The bridge reconnects when the bounded watch ends. Each route expires at the earlier of its own `expires_at` or the workspace staleness limit, even with a stalled stream. A renewal alone does not reload Envoy. A new installation gets a new connection pool.
 - **Failures.** A transient failure, interrupted page sequence, or repeated page token preserves the last complete result. Retries back off from 1 to 30 seconds. The bridge withdraws stale routes after `discovery.maxStale` (2 minutes by default). Set it higher than the polling interval plus the request timeout. Access denial, a missing workspace, invalid hostnames, cross-workspace records, or exceeding the route limit withdraws the affected workspace immediately.
-- **Readiness.** Each workspace must first return a complete result or a definitive error. At least one workspace must have a valid result, and Envoy must have loaded the current RDS version. Envoy's admin listener binds to loopback.
-- **Updates.** The bridge replaces the RDS file only when its contents change. Removing a route blocks new requests. Existing WebSockets and long-lived streams remain subject to endpoint behavior and idle timeouts.
-- **Credential rotation.** The sync process rereads the token on each poll and loads the CA, certificate, and key on each new connection. It reads the certificate and key from the same Kubernetes Secret generation. It reconnects on the first poll after one minute. When Envoy's static TLS files change, run `kubectl -n openshell rollout restart deployment/service-bridge`.
+- **Readiness.** Each workspace must first return a complete result or a definitive error. At least one workspace must have a valid result, and Envoy must have loaded the current RDS version and the expected set of active Supervisor clusters. Readiness does not check application health. Envoy's admin listener binds to loopback.
+- **Updates.** The bridge replaces each configuration file only when its contents change. During a cluster change an in-flight request may briefly receive 503 until both files load. Removing a route blocks new requests. Existing WebSockets and long-lived streams remain subject to endpoint behavior and idle timeouts.
+- **Credential rotation.** The sync process rereads the token on each poll or new watch and loads the CA, certificate, and key on each new connection. It reads the certificate and key from the same Kubernetes Secret generation. Polling connections rotate after one minute. When Envoy's static TLS files change, run `kubectl -n openshell rollout restart deployment/service-bridge`.
 
 ## Build and test
 
 ### GitHub Actions
 
-The [Build image workflow](.github/workflows/image.yml) runs Go and Helm checks and builds Linux amd64 and arm64 images on pushes to `main` and manual runs. Download and extract the workflow artifact within seven days, then load the archive for your platform with `docker load -i bridge-amd64.tar` or `docker load -i bridge-arm64.tar`.
+The [Build image workflow](.github/workflows/image.yml) checks Go and Helm, exercises both modes with the packaged Envoy binary, and builds Linux amd64 and arm64 images on pushes to `main` and manual runs. Download and extract the workflow artifact within seven days, then load the archive for your platform with `docker load -i bridge-amd64.tar` or `docker load -i bridge-arm64.tar`.
 
 Both archives use `joe4hu/openshell-service-bridge:dev-<first 12 characters of the commit SHA>`. To publish the multi-platform tag to Docker Hub, configure the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets, run the workflow manually on `main`, and select **publish**.
 
@@ -157,15 +199,15 @@ Install Go 1.26.12 or later, Helm 3, Make, and Docker with BuildKit. The integra
 ```sh
 make test
 make integration
-make image IMAGE=openshell-service-bridge:0.1.0
+make image IMAGE=openshell-service-bridge:0.2.0
 ```
 
-The integration test starts Envoy with the Helm-rendered bootstrap and uses a mock TLS Gateway on loopback. It exercises gRPC pagination, HTTP forwarding, TLS, readiness, and route withdrawal.
+The integration test uses the Helm bootstrap, a real Envoy process, and mock TLS Gateway and Supervisor listeners on loopback. It exercises pagination, watch reconnects, snapshots, lease expiry, endpoint replacement, TLS, HTTP/1.1, HTTP/2, readiness and route withdrawal.
 
 Run `make binaries` before invoking `docker build` directly. It cross-compiles static Linux binaries for amd64 and arm64. BuildKit selects the binary using `TARGETARCH`. To deploy a local build, push it to a registry the cluster can reach or preload it on the nodes, then set the chart's `image` value to the full image reference.
 
 ## Upstream implementation
 
-The bridge adapts workspace snapshots, discovery retries, readiness, credential rotation, and connection limits from [OpenShell v0.1.14 service-router-envoy](https://github.com/ai-openshell/openshell/tree/7cccb5afd881b06427c0aa0f053f8e429befd348/crates/openshell-service-router-envoy). The upstream module selects a Supervisor using TLS SNI. This bridge selects a Gateway service by HTTP path and publishes file-based RDS updates from OpenShell v0.1.11 `ListServices` responses.
+The bridge adapts workspace snapshots, discovery retries, readiness, credential rotation, and connection limits from [OpenShell v0.1.14 service-router-envoy](https://github.com/ai-openshell/openshell/tree/7cccb5afd881b06427c0aa0f053f8e429befd348/crates/openshell-service-router-envoy). The upstream module selects a Supervisor using TLS SNI. This bridge selects the service by HTTP path and publishes file-based RDS and CDS updates from the OpenShell v0.1.11 APIs.
 
 The image follows the [upstream Dockerfile](https://github.com/ai-openshell/openshell/blob/v0.1.14/deploy/docker/Dockerfile.service-router-envoy) for prebuilt binaries, a pinned Envoy digest, and a non-root entry point. See [NOTICE](NOTICE) for attribution.

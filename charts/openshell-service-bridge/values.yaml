@@ -1,10 +1,18 @@
 replicas: 1
-image: openshell-service-bridge:0.1.0
+image: openshell-service-bridge:0.2.0
 publicHost: apps.example.com
 tlsSecret: apps-tls
 # Optional client CA (ca.crt) for visitors using mutual TLS.
 visitorCASecret: ""
 workspaces: [default]
+routing:
+  mode: gateway
+supervisor:
+  # Set both values to match the Supervisor app listener in supervisor mode.
+  serviceDomain: ""
+  caSecret: ""
+  discovery:
+    mode: watch
 gateway:
   host: openshell-gateway.default.svc.cluster.local
   port: 8080

@@ -58,6 +58,12 @@ data:
                       - name: envoy.filters.http.router
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+    {{- if eq .Values.routing.mode "supervisor" }}
+    dynamic_resources:
+      cds_config:
+        resource_api_version: V3
+        path_config_source: {path: /routes/clusters.json}
+    {{- else }}
       clusters:
         - name: tenant_gateway
           type: STRICT_DNS
@@ -91,3 +97,4 @@ data:
                   - certificate_chain: {filename: /etc/upstream/tls.crt}
                     private_key: {filename: /etc/upstream/tls.key}
                 {{- end }}
+    {{- end }}

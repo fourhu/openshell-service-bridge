@@ -1,5 +1,13 @@
 {{- $g := .Values.gateway -}}
 {{- $d := .Values.discovery -}}
+{{- $s := .Values.supervisor -}}
+{{- $direct := eq .Values.routing.mode "supervisor" -}}
+{{- if and $direct (or (not $s.caSecret) (not $s.serviceDomain)) -}}
+{{- fail "supervisor.caSecret and supervisor.serviceDomain required in supervisor mode" -}}
+{{- end -}}
+{{- if and $direct (eq $s.discovery.mode "watch") (gt (len .Values.workspaces) 4) -}}
+{{- fail "select supervisor.discovery.mode=snapshot for more than four workspaces" -}}
+{{- end -}}
 {{- if not (or $d.clientSecret $d.tokenSecret) -}}
 {{- fail "discovery.clientSecret or discovery.tokenSecret required" -}}
 {{- end }}
@@ -38,7 +46,14 @@ spec:
             - {{ printf "--gateway=%s:%v" $g.host $g.port | quote }}
             - {{ printf "--server-name=%s" $g.serverName | quote }}
             - {{ printf "--public-host=%s" .Values.publicHost | quote }}
+            - --routing-mode={{ .Values.routing.mode }}
+            {{- if $direct }}
+            - {{ printf "--service-domain=%s" $s.serviceDomain | quote }}
+            - --supervisor-discovery={{ $s.discovery.mode }}
+            - --supervisor-ca=/etc/supervisor/ca.crt
+            {{- else }}
             - {{ printf "--service-domain=%s" $g.serviceDomain | quote }}
+            {{- end }}
             - {{ printf "--workspaces=%s" (join "," .Values.workspaces) | quote }}
             - --max-routes={{ $d.maxRoutes }}
             - --interval={{ $d.interval }}
@@ -70,6 +85,9 @@ spec:
           command: ["/bin/sh", "-ec"]
           args:
             - |
+              {{- if $direct }}
+              until test -s /routes/clusters.json; do sleep 1; done
+              {{- end }}
               until test -s /routes/routes.json; do sleep 1; done
               exec /usr/local/bin/envoy --disable-hot-restart -c /etc/bridge/envoy.yaml
           ports:
@@ -81,9 +99,13 @@ spec:
             - {name: routes, mountPath: /routes, readOnly: true}
             - {name: bootstrap, mountPath: /etc/bridge, readOnly: true}
             - {name: apps, mountPath: /etc/apps, readOnly: true}
+            {{- if $direct }}
+            - {name: supervisor-ca, mountPath: /etc/supervisor, readOnly: true}
+            {{- else }}
             - {name: gateway-ca, mountPath: /etc/gateway, readOnly: true}
             {{- if $g.clientSecret }}
             - {name: upstream, mountPath: /etc/upstream, readOnly: true}
+            {{- end }}
             {{- end }}
             {{- if .Values.visitorCASecret }}
             - {name: visitors, mountPath: /etc/visitors, readOnly: true}
@@ -105,7 +127,12 @@ spec:
         - name: token
           secret: {secretName: {{ $d.tokenSecret | quote }}}
         {{- end }}
-        {{- if $g.clientSecret }}
+        {{- if $direct }}
+        - name: supervisor-ca
+          secret:
+            secretName: {{ $s.caSecret | quote }}
+            items: [{key: ca.crt, path: ca.crt}]
+        {{- else if $g.clientSecret }}
         - name: upstream
           secret: {secretName: {{ $g.clientSecret | quote }}}
         {{- end }}

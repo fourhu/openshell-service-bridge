@@ -14,41 +14,51 @@ import (
 
 type object = map[string]any
 
-func forward(prefix, host string) object {
+func forward(prefix string, target route) object {
 	return object{
 		"match": object{"prefix": prefix},
 		"route": object{
-			"cluster":              "tenant_gateway",
+			"cluster":              target.cluster(),
 			"prefix_rewrite":       "/",
-			"host_rewrite_literal": host,
+			"host_rewrite_literal": target.host,
 			"timeout":              "0s",
 		},
 	}
 }
 
+func sorted(services routes) []route {
+	return slices.SortedFunc(maps.Values(services), func(a, b route) int { return strings.Compare(a.host, b.host) })
+}
+
 func snapshot(publicHost string, services routes) ([]byte, string, error) {
 	rules := make([]object, 0, len(services)+1)
-	for _, host := range slices.Sorted(maps.Values(services)) {
-		// gatewayHost validates exactly one label before the configured domain.
-		// Keep that label intact for both readable and hashed Gateway URLs.
-		serviceLabel, _, _ := strings.Cut(host, ".")
-		rules = append(rules, forward("/"+serviceLabel+"/", host))
+	for _, target := range sorted(services) {
+		// Keep both readable and hashed service labels intact.
+		serviceLabel, _, _ := strings.Cut(target.host, ".")
+		rules = append(rules, forward("/"+serviceLabel+"/", target))
 	}
 	rules = append(rules, object{
 		"match":           object{"prefix": "/"},
 		"direct_response": object{"status": 404},
 	})
 	resource := object{
-		"@type":         "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
-		"name":          "sandbox_services",
-		"virtual_hosts": []object{{"name": "apps", "domains": []string{publicHost}, "routes": rules}},
+		"@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
+		"name":  "sandbox_services",
+		// CDS and RDS files can load in either order. A missing immutable
+		// cluster fails closed until Envoy activates it.
+		"validate_clusters": false,
+		"virtual_hosts":     []object{{"name": "apps", "domains": []string{publicHost}, "routes": rules}},
 	}
-	data, err := json.Marshal(resource)
+	return response([]object{resource})
+}
+
+func response(resources []object) ([]byte, string, error) {
+	data, err := json.Marshal(resources)
 	if err != nil {
 		return nil, "", err
 	}
 	version := fmt.Sprintf("%x", sha256.Sum256(data))
-	response, err := json.Marshal(object{"version_info": version, "resources": []json.RawMessage{data}})
+	response, err := json.Marshal(object{"version_info": version, "resources": json.RawMessage(data)})
 	return response, version, err
 }
 
