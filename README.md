@@ -188,9 +188,11 @@ If your existing entry point requires visitor certificates, configure `visitorCA
 
 ### GitHub Actions
 
-The [Build image workflow](.github/workflows/image.yml) checks Go and Helm, exercises both modes with the packaged Envoy binary, and builds Linux amd64 and arm64 images on pushes to `main` and manual runs. Download and extract the workflow artifact within seven days, then load the archive for your platform with `docker load -i bridge-amd64.tar` or `docker load -i bridge-arm64.tar`.
+The [GitHub Actions workflow](.github/workflows/image.yml) runs on every branch push and pull request. The first job checks Go formatting, module metadata, vet, race tests and Helm. Once it passes, the image job builds Linux amd64 and arm64 archives and runs both routing modes with the packaged Envoy binary.
 
-Both archives use `joe4hu/openshell-service-bridge:dev-<first 12 characters of the commit SHA>`. To publish the multi-platform tag to Docker Hub, configure the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets, run the workflow manually on `main`, and select **publish**.
+Every successful push to `main`, including a merged pull request, publishes the multi-platform tag `joe4hu/openshell-service-bridge:dev-<first 12 characters of the commit SHA>` to Docker Hub. Set the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` for publishing. Pull requests and pushes to other branches build the same archives and skip publishing. Manual runs only publish when you select **publish** on `main`.
+
+Download and extract the workflow artifact within seven days. Load the archive for your platform with `docker load -i bridge-amd64.tar` or `docker load -i bridge-arm64.tar`.
 
 ### Local builds
 

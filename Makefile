@@ -6,11 +6,13 @@ ARCH ?= $(shell go env GOARCH)
 .PHONY: test integration binaries image
 
 test:
-	go vet ./...
+	@unformatted="$$(gofmt -l cmd)" || exit 1; \
+	if [ -n "$$unformatted" ]; then echo "Run gofmt on these files"; echo "$$unformatted"; exit 1; fi
+	go mod tidy -diff
+	go vet -tags=integration ./...
 	go test -race ./...
 	helm lint $(CHART)
 	helm template test $(CHART) --set visitorCASecret=visitors --set gateway.clientSecret=upstream --set discovery.clientSecret= --set discovery.tokenSecret=discovery-token >/dev/null
-
 	helm template test $(CHART) --set routing.mode=supervisor,supervisor.serviceDomain=services.internal,supervisor.caSecret=app-ca >/dev/null
 	helm template test $(CHART) --set routing.mode=supervisor,supervisor.serviceDomain=services.internal,supervisor.caSecret=app-ca,supervisor.discovery.mode=snapshot >/dev/null
 	! helm template test $(CHART) --set routing.mode=supervisor >/dev/null 2>&1
