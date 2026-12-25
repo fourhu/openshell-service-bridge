@@ -1,6 +1,13 @@
 apiVersion: v2
 name: openshell-service-bridge
-description: Path routing for OpenShell services via Gateway or Supervisor
+description: Path-based HTTPS routing for OpenShell services through a Gateway or Supervisor
 type: application
-version: 0.2.0
-appVersion: "0.2.0"
+version: 0.3.0
+appVersion: "dev-0d684080a575"
+home: https://github.com/fourhu/openshell-service-bridge
+sources:
+  - https://github.com/fourhu/openshell-service-bridge
+keywords:
+  - openshell
+  - envoy
+  - reverse-proxy

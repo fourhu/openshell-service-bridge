@@ -1,88 +1,110 @@
-{{- $g := .Values.gateway -}}
-{{- $d := .Values.discovery -}}
-{{- $s := .Values.supervisor -}}
+{{- include "openshell-service-bridge.validate" . -}}
 {{- $direct := eq .Values.routing.mode "supervisor" -}}
-{{- if and $direct (or (not $s.caSecret) (not $s.serviceDomain)) -}}
-{{- fail "supervisor.caSecret and supervisor.serviceDomain required in supervisor mode" -}}
-{{- end -}}
-{{- if and $direct (eq $s.discovery.mode "watch") (gt (len .Values.workspaces) 4) -}}
-{{- fail "select supervisor.discovery.mode=snapshot for more than four workspaces" -}}
-{{- end -}}
-{{- if not (or $d.clientSecret $d.tokenSecret) -}}
-{{- fail "discovery.clientSecret or discovery.tokenSecret required" -}}
-{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .Release.Name }}
+  name: {{ include "openshell-service-bridge.fullname" . }}
+  labels:
+    {{- include "openshell-service-bridge.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.replicas }}
+  replicas: {{ default .Values.replicaCount .Values.replicas }}
   selector:
-    matchLabels: &labels
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/name: openshell-service-bridge
+    matchLabels:
+      {{- include "openshell-service-bridge.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      labels: *labels
+      labels:
+        {{- include "openshell-service-bridge.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       annotations:
-        checksum/bootstrap: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/bootstrap: {{ include "openshell-service-bridge.envoy" . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
       automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        seccompProfile: {type: RuntimeDefault}
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: route-sync
-          image: {{ .Values.image | quote }}
-          securityContext: &restricted
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities: {drop: [ALL]}
-          command: ["/usr/local/bin/route-sync"]
+          image: {{ include "openshell-service-bridge.image" . | quote }}
+          {{- if kindIs "map" .Values.image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- with .Values.routeSync.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command:
+            - /usr/local/bin/route-sync
           args:
-            - {{ printf "--gateway=%s:%v" $g.host $g.port | quote }}
-            - {{ printf "--server-name=%s" $g.serverName | quote }}
+            - {{ printf "--gateway=%s:%v" .Values.gateway.host .Values.gateway.port | quote }}
+            - {{ printf "--server-name=%s" .Values.gateway.serverName | quote }}
             - {{ printf "--public-host=%s" .Values.publicHost | quote }}
             - --routing-mode={{ .Values.routing.mode }}
             {{- if $direct }}
-            - {{ printf "--service-domain=%s" $s.serviceDomain | quote }}
-            - --supervisor-discovery={{ $s.discovery.mode }}
+            - {{ printf "--service-domain=%s" .Values.supervisor.serviceDomain | quote }}
+            - --supervisor-discovery={{ .Values.supervisor.discovery.mode }}
             - --supervisor-ca=/etc/supervisor/ca.crt
             {{- else }}
-            - {{ printf "--service-domain=%s" $g.serviceDomain | quote }}
+            - {{ printf "--service-domain=%s" .Values.gateway.serviceDomain | quote }}
             {{- end }}
             - {{ printf "--workspaces=%s" (join "," .Values.workspaces) | quote }}
-            - --max-routes={{ $d.maxRoutes }}
-            - --interval={{ $d.interval }}
-            - --timeout={{ $d.timeout }}
-            - --max-stale={{ $d.maxStale }}
-            {{- if $d.clientSecret }}
+            - --max-routes={{ .Values.discovery.maxRoutes }}
+            - --interval={{ .Values.discovery.interval }}
+            - --timeout={{ .Values.discovery.timeout }}
+            - --max-stale={{ .Values.discovery.maxStale }}
+            {{- if .Values.discovery.clientSecret }}
             - --cert=/etc/discovery/tls.crt
             - --key=/etc/discovery/tls.key
             {{- end }}
-            {{- if $d.tokenSecret }}
+            {{- if .Values.discovery.tokenSecret }}
             - --token-file=/etc/token/token
             {{- end }}
           readinessProbe:
-            httpGet: {port: 8081, path: /ready}
+            httpGet:
+              path: /ready
+              port: 8081
             periodSeconds: 3
             timeoutSeconds: 2
           volumeMounts:
-            - {name: routes, mountPath: /routes}
-            - {name: gateway-ca, mountPath: /etc/gateway, readOnly: true}
-            {{- if $d.clientSecret }}
-            - {name: discovery-client, mountPath: /etc/discovery, readOnly: true}
+            - name: routes
+              mountPath: /routes
+            - name: gateway-ca
+              mountPath: /etc/gateway
+              readOnly: true
+            {{- if .Values.discovery.clientSecret }}
+            - name: discovery-client
+              mountPath: /etc/discovery
+              readOnly: true
             {{- end }}
-            {{- if $d.tokenSecret }}
-            - {name: token, mountPath: /etc/token, readOnly: true}
+            {{- if .Values.discovery.tokenSecret }}
+            - name: token
+              mountPath: /etc/token
+              readOnly: true
             {{- end }}
         - name: envoy
-          image: {{ .Values.image | quote }}
-          securityContext: *restricted
-          command: ["/bin/sh", "-ec"]
+          image: {{ include "openshell-service-bridge.image" . | quote }}
+          {{- if kindIs "map" .Values.image }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- with .Values.envoy.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command:
+            - /bin/sh
+            - -ec
           args:
             - |
               {{- if $direct }}
@@ -91,52 +113,90 @@ spec:
               until test -s /routes/routes.json; do sleep 1; done
               exec /usr/local/bin/envoy --disable-hot-restart -c /etc/bridge/envoy.yaml
           ports:
-            - {name: https, containerPort: 8443}
+            - name: https
+              containerPort: 8443
+              protocol: TCP
           readinessProbe:
-            tcpSocket: {port: https}
+            tcpSocket:
+              port: https
             periodSeconds: 3
           volumeMounts:
-            - {name: routes, mountPath: /routes, readOnly: true}
-            - {name: bootstrap, mountPath: /etc/bridge, readOnly: true}
-            - {name: apps, mountPath: /etc/apps, readOnly: true}
+            - name: routes
+              mountPath: /routes
+              readOnly: true
+            - name: bootstrap
+              mountPath: /etc/bridge
+              readOnly: true
+            - name: apps
+              mountPath: /etc/apps
+              readOnly: true
             {{- if $direct }}
-            - {name: supervisor-ca, mountPath: /etc/supervisor, readOnly: true}
+            - name: supervisor-ca
+              mountPath: /etc/supervisor
+              readOnly: true
             {{- else }}
-            - {name: gateway-ca, mountPath: /etc/gateway, readOnly: true}
-            {{- if $g.clientSecret }}
-            - {name: upstream, mountPath: /etc/upstream, readOnly: true}
+            - name: gateway-ca
+              mountPath: /etc/gateway
+              readOnly: true
+            {{- if .Values.gateway.clientSecret }}
+            - name: upstream
+              mountPath: /etc/upstream
+              readOnly: true
             {{- end }}
             {{- end }}
             {{- if .Values.visitorCASecret }}
-            - {name: visitors, mountPath: /etc/visitors, readOnly: true}
+            - name: visitors
+              mountPath: /etc/visitors
+              readOnly: true
             {{- end }}
       volumes:
         - name: routes
           emptyDir: {}
         - name: bootstrap
-          configMap: {name: {{ .Release.Name }}-envoy}
+          configMap:
+            name: {{ include "openshell-service-bridge.fullname" . }}-envoy
         - name: apps
-          secret: {secretName: {{ .Values.tlsSecret | quote }}}
+          secret:
+            secretName: {{ .Values.tlsSecret | quote }}
         - name: gateway-ca
-          secret: {secretName: {{ $g.caSecret | quote }}}
-        {{- if $d.clientSecret }}
+          secret:
+            secretName: {{ .Values.gateway.caSecret | quote }}
+        {{- if .Values.discovery.clientSecret }}
         - name: discovery-client
-          secret: {secretName: {{ $d.clientSecret | quote }}}
+          secret:
+            secretName: {{ .Values.discovery.clientSecret | quote }}
         {{- end }}
-        {{- if $d.tokenSecret }}
+        {{- if .Values.discovery.tokenSecret }}
         - name: token
-          secret: {secretName: {{ $d.tokenSecret | quote }}}
+          secret:
+            secretName: {{ .Values.discovery.tokenSecret | quote }}
         {{- end }}
         {{- if $direct }}
         - name: supervisor-ca
           secret:
-            secretName: {{ $s.caSecret | quote }}
-            items: [{key: ca.crt, path: ca.crt}]
-        {{- else if $g.clientSecret }}
+            secretName: {{ .Values.supervisor.caSecret | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- else if .Values.gateway.clientSecret }}
         - name: upstream
-          secret: {secretName: {{ $g.clientSecret | quote }}}
+          secret:
+            secretName: {{ .Values.gateway.clientSecret | quote }}
         {{- end }}
         {{- if .Values.visitorCASecret }}
         - name: visitors
-          secret: {secretName: {{ .Values.visitorCASecret | quote }}}
+          secret:
+            secretName: {{ .Values.visitorCASecret | quote }}
         {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

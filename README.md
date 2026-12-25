@@ -113,10 +113,10 @@ Provide a discovery certificate, a token, or both. For token-only discovery, set
 
 ### 3. Install the bridge
 
-Save the example below as `tenant.yaml`. Set `image` to a [build of this revision](#build-and-test) available to your cluster. The example uses the local build tag. Replace the hostnames, workspaces, and Secret names with your deployment values. The Gateway certificate must cover `gateway.serverName` in its DNS subject alternative names. Both containers use the same Gateway TLS port. The example assumes the Gateway requires a client certificate from Envoy.
+Save the example below as `tenant.yaml`. The [Helm chart](charts/openshell-service-bridge/README.md) defaults to a published Docker Hub image. To use a different build, set `image.repository` and `image.tag`. Replace the hostnames, workspaces, and Secret names with your deployment values. The Gateway certificate must cover `gateway.serverName` in its DNS subject alternative names. Both containers use the same Gateway TLS port. The example assumes the Gateway requires a client certificate from Envoy.
 
 ```yaml
-image: openshell-service-bridge:0.2.0
+replicaCount: 1
 publicHost: apps.example.com
 workspaces: [dev, prod]
 tlsSecret: apps-tls
@@ -206,7 +206,7 @@ make image IMAGE=openshell-service-bridge:0.2.0
 
 The integration test uses the Helm bootstrap, a real Envoy process, and mock TLS Gateway and Supervisor listeners on loopback. It exercises pagination, watch reconnects, snapshots, lease expiry, endpoint replacement, TLS, HTTP/1.1, HTTP/2, readiness and route withdrawal.
 
-Run `make binaries` before invoking `docker build` directly. It cross-compiles static Linux binaries for amd64 and arm64. BuildKit selects the binary using `TARGETARCH`. To deploy a local build, push it to a registry the cluster can reach or preload it on the nodes, then set the chart's `image` value to the full image reference.
+Run `make binaries` before invoking `docker build` directly. It cross-compiles static Linux binaries for amd64 and arm64. BuildKit selects the binary using `TARGETARCH`. To deploy a local build, push it to a registry the cluster can reach or preload it on the nodes, then set `image.repository` and `image.tag` to match your build.
 
 ## Upstream implementation
 

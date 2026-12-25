@@ -3,29 +3,131 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "replicas",
+    "replicaCount",
     "image",
+    "imagePullSecrets",
+    "fullnameOverride",
+    "service",
     "publicHost",
     "tlsSecret",
     "visitorCASecret",
     "workspaces",
-    "gateway",
-    "discovery",
     "routing",
-    "supervisor"
+    "gateway",
+    "supervisor",
+    "discovery",
+    "podLabels",
+    "podAnnotations",
+    "podSecurityContext",
+    "securityContext",
+    "routeSync",
+    "envoy",
+    "nodeSelector",
+    "tolerations",
+    "affinity"
   ],
   "properties": {
-    "replicas": {
+    "replicaCount": {
       "type": "integer",
       "minimum": 1
     },
+    "replicas": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Deprecated. Overrides replicaCount for compatibility with 0.2."
+    },
     "image": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "repository",
+            "tag",
+            "pullPolicy"
+          ],
+          "properties": {
+            "repository": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^\\S+$"
+            },
+            "tag": {
+              "type": "string",
+              "pattern": "^([a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?$"
+            },
+            "pullPolicy": {
+              "type": "string",
+              "enum": [
+                "Always",
+                "IfNotPresent",
+                "Never"
+              ]
+            }
+          }
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "description": "Deprecated full image reference for 0.2 values files."
+        }
+      ]
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "fullnameOverride": {
       "type": "string",
-      "minLength": 1
+      "maxLength": 57,
+      "pattern": "^$|^[a-z]([a-z0-9-]*[a-z0-9])?$"
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "port",
+        "annotations"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "ClusterIP",
+            "NodePort",
+            "LoadBalancer"
+          ]
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
     },
     "publicHost": {
       "type": "string",
-      "minLength": 1
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"
     },
     "tlsSecret": {
       "type": "string",
@@ -43,6 +145,22 @@
         "type": "string",
         "maxLength": 19,
         "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+      }
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "gateway",
+            "supervisor"
+          ]
+        }
       }
     },
     "gateway": {
@@ -83,6 +201,39 @@
         }
       }
     },
+    "supervisor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "serviceDomain",
+        "caSecret",
+        "discovery"
+      ],
+      "properties": {
+        "serviceDomain": {
+          "type": "string"
+        },
+        "caSecret": {
+          "type": "string"
+        },
+        "discovery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "watch",
+                "snapshot"
+              ]
+            }
+          }
+        }
+      }
+    },
     "discovery": {
       "type": "object",
       "additionalProperties": false,
@@ -119,54 +270,80 @@
         }
       }
     },
-    "routing": {
+    "podLabels": {
       "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "mode"
-      ],
-      "properties": {
-        "mode": {
-          "type": "string",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "propertyNames": {
+        "not": {
           "enum": [
-            "gateway",
-            "supervisor"
+            "helm.sh/chart",
+            "app.kubernetes.io/name",
+            "app.kubernetes.io/instance",
+            "app.kubernetes.io/version",
+            "app.kubernetes.io/managed-by"
           ]
         }
       }
     },
-    "supervisor": {
+    "podAnnotations": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "propertyNames": {
+        "not": {
+          "enum": [
+            "checksum/bootstrap"
+          ]
+        }
+      }
+    },
+    "podSecurityContext": {
+      "type": "object"
+    },
+    "securityContext": {
+      "type": "object"
+    },
+    "routeSync": {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "serviceDomain",
-        "caSecret",
-        "discovery"
+        "resources"
       ],
       "properties": {
-        "serviceDomain": {
-          "type": "string"
-        },
-        "caSecret": {
-          "type": "string"
-        },
-        "discovery": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "mode"
-          ],
-          "properties": {
-            "mode": {
-              "type": "string",
-              "enum": [
-                "watch",
-                "snapshot"
-              ]
-            }
-          }
+        "resources": {
+          "type": "object"
         }
       }
+    },
+    "envoy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "resources"
+      ],
+      "properties": {
+        "resources": {
+          "type": "object"
+        }
+      }
+    },
+    "nodeSelector": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "tolerations": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "affinity": {
+      "type": "object"
     }
   }
 }
