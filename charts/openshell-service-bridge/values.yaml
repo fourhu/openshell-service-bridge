@@ -1,0 +1,23 @@
+replicas: 1
+image: openshell-service-bridge:0.1.0
+publicHost: apps.example.com
+tlsSecret: apps-tls
+# Optional client CA (ca.crt) for visitors using mutual TLS.
+visitorCASecret: ""
+workspaces: [default]
+gateway:
+  host: openshell-gateway.default.svc.cluster.local
+  port: 8080
+  serverName: gateway.example.com
+  serviceDomain: apps.internal
+  caSecret: gateway-ca
+  # Credentials for Envoy's upstream TLS session only.
+  clientSecret: ""
+discovery:
+  # Only route-sync receives these credentials. Provide either or both.
+  clientSecret: discovery-client
+  tokenSecret: ""
+  maxRoutes: 4096
+  interval: 10s
+  timeout: 8s
+  maxStale: 2m

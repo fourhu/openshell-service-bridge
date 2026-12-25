@@ -1,0 +1,6 @@
+apiVersion: v2
+name: openshell-service-bridge
+description: Path routing for OpenShell services through a tenant Gateway
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

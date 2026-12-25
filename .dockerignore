@@ -1,0 +1,8 @@
+**
+!.build/
+!.build/prebuilt-binaries/
+!.build/prebuilt-binaries/amd64/
+!.build/prebuilt-binaries/arm64/
+!.build/prebuilt-binaries/*/route-sync
+!LICENSE
+!NOTICE

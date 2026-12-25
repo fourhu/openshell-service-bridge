@@ -1,0 +1,121 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "replicas",
+    "image",
+    "publicHost",
+    "tlsSecret",
+    "visitorCASecret",
+    "workspaces",
+    "gateway",
+    "discovery"
+  ],
+  "properties": {
+    "replicas": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "image": {
+      "type": "string",
+      "minLength": 1
+    },
+    "publicHost": {
+      "type": "string",
+      "minLength": 1
+    },
+    "tlsSecret": {
+      "type": "string",
+      "minLength": 1
+    },
+    "visitorCASecret": {
+      "type": "string"
+    },
+    "workspaces": {
+      "type": "array",
+      "uniqueItems": true,
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "string",
+        "maxLength": 19,
+        "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "port",
+        "serverName",
+        "serviceDomain",
+        "caSecret",
+        "clientSecret"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "serverName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "serviceDomain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "caSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "clientSecret": {
+          "type": "string"
+        }
+      }
+    },
+    "discovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "clientSecret",
+        "tokenSecret",
+        "maxRoutes",
+        "interval",
+        "timeout",
+        "maxStale"
+      ],
+      "properties": {
+        "clientSecret": {
+          "type": "string"
+        },
+        "tokenSecret": {
+          "type": "string"
+        },
+        "maxRoutes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "interval": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+        },
+        "timeout": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+        },
+        "maxStale": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+        }
+      }
+    }
+  }
+}
