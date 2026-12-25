@@ -68,7 +68,7 @@ Two replicas × two workspaces × one stream per workspace already use four stre
 ## Operational limits
 
 - Gateway mode omits HTTP/2-only services. Unmatched paths return 404. Check the warning logs and `openshell_service_bridge_skipped_services` at `/metrics` on port 8081. For HTTP/2 backends, use Supervisor with HTTP/2 through the entire request path.
-- Path mode automatically uses the matched route for redirects, cookie paths and selected HTML attributes. No application list is needed when sandboxes change. `routing.rewriteRedirects` controls redirects alone. The filter does not rewrite URLs that JavaScript constructs at runtime. See [dynamic applications](../../README.md#dynamic-applications) and [browser checks](../../docs/path-compatibility.md).
+- In path mode, the bridge sets `X-Forwarded-Prefix` from discovery and keeps redirects like `/login` under that prefix. Root-relative JavaScript requests, asset links and cookies still need application support. See [redirects on one hostname](../../README.md#redirects-on-one-hostname).
 - All paths on one host share a browser origin. For separate origins, use `routing.addressing: subdomain`, wildcard DNS and wildcard TLS. Do not share parent-domain cookies between untrusted applications.
 - Each Pod maintains its own route view. Updates converge asynchronously. Clients must reconnect long-lived streams after termination. See the [rollout and discovery guide](../../README.md#replicas-and-rollouts) for concurrency limits and failure behavior.
 

@@ -28,10 +28,8 @@ expect '[select(.kind == "PodDisruptionBudget")] | length == 0'
 expect 'select(.kind == "Deployment") | .spec.template.spec.terminationGracePeriodSeconds == 25'
 expect 'select(.kind == "Deployment") | .spec.template.spec.containers[] | select(.name == "envoy") | .lifecycle.preStop.exec.command[1] == "--drain=20s"'
 
-expect 'select(.kind == "ConfigMap") | .data."envoy.yaml" | contains("function envoy_on_response(handle)")'
 render --set routing.rewriteRedirects=false
-expect 'select(.kind == "ConfigMap") | .data."envoy.yaml" | contains("local rewrite_redirects = false")'
-expect 'select(.kind == "ConfigMap") | .data."envoy.yaml" | contains("scopeCookies(h, prefix)")'
+expect 'select(.kind == "ConfigMap") | .data."envoy.yaml" | contains("envoy.filters.http.lua") | not'
 
 cat > "$work/peers.yaml" <<'YAML'
 replicaCount: 2
