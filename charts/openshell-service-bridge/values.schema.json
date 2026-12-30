@@ -12,7 +12,8 @@
     "gateway",
     "discovery",
     "routing",
-    "supervisor"
+    "supervisor",
+    "checks"
   ],
   "properties": {
     "replicas": {
@@ -107,15 +108,15 @@
         },
         "interval": {
           "type": "string",
-          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+$"
         },
         "timeout": {
           "type": "string",
-          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+$"
         },
         "maxStale": {
           "type": "string",
-          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$"
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+$"
         }
       }
     },
@@ -167,6 +168,122 @@
           }
         }
       }
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "publisherVerified",
+        "namespace",
+        "service",
+        "clientURI",
+        "targets"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "publisherVerified": {
+          "type": "boolean"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "service": {
+          "type": "string"
+        },
+        "clientURI": {
+          "type": "string"
+        },
+        "targets": {
+          "type": "object"
+        }
+      }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "checks": {
+            "properties": {
+              "enabled": {
+                "const": true
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "workspaces": {
+            "maxItems": 1
+          },
+          "visitorCASecret": {
+            "minLength": 1
+          },
+          "checks": {
+            "properties": {
+              "publisherVerified": {
+                "const": true
+              },
+              "namespace": {
+                "type": "string",
+                "maxLength": 63,
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+              },
+              "service": {
+                "type": "string",
+                "maxLength": 63,
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+              },
+              "clientURI": {
+                "pattern": "^spiffe://[a-z0-9.-]+/ns/[a-z0-9-]+/sa/[a-z0-9-]+$"
+              },
+              "targets": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string",
+                  "maxLength": 63,
+                  "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                },
+                "minProperties": 1,
+                "additionalProperties": {
+                  "type": "object",
+                  "propertyNames": {
+                    "type": "string",
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                  },
+                  "minProperties": 1,
+                  "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "query",
+                      "scheduled"
+                    ],
+                    "properties": {
+                      "query": {
+                        "type": "string",
+                        "pattern": "\\S"
+                      },
+                      "scheduled": {
+                        "type": "boolean"
+                      },
+                      "model": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

@@ -105,8 +105,8 @@ func scope(workspace string) *model.WorkspaceSelector {
 	return &model.WorkspaceSelector{Selection: &model.WorkspaceSelector_Workspace{Workspace: workspace}}
 }
 
-func collect(ctx context.Context, client pb.OpenShellClient, workspace, domain, tokenFile string, limit int) (routes, error) {
-	ctx, err := authenticated(ctx, tokenFile)
+func collect(ctx context.Context, client pb.OpenShellClient, workspace string, c config) (routes, error) {
+	ctx, err := authenticated(ctx, c.tokenFile)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +115,8 @@ func collect(ctx context.Context, client pb.OpenShellClient, workspace, domain, 
 		PageSize:       500,
 	}
 	found := make(routes)
-	remaining := limit
+	remaining := c.maxRoutes
+	seenKeys := map[endpoint]bool{}
 	seen := map[string]bool{}
 	for {
 		page, err := client.ListServices(ctx, req)
@@ -131,17 +132,24 @@ func collect(ctx context.Context, client pb.OpenShellClient, workspace, domain, 
 			if ep.GetMetadata().GetWorkspace() != workspace {
 				return nil, status.Error(codes.DataLoss, "unexpected workspace in ListServices")
 			}
+			key := endpoint{workspace, ep.Sandbox, ep.Name}
+			// A conflicting publication must not disappear behind Web eligibility filters.
+			if c.checks != nil {
+				if seenKeys[key] {
+					return nil, status.Error(codes.DataLoss, "duplicate checks endpoint")
+				}
+				seenKeys[key] = true
+			}
 			if !ep.GetDomain() || item.GatewayUrl == "" || ep.BackendHttpVersion == pb.ServiceBackendHttpVersion_SERVICE_BACKEND_HTTP_VERSION_HTTP2 {
 				continue
 			}
 			if !label.MatchString(ep.Sandbox) || (ep.Name != "" && !label.MatchString(ep.Name)) {
 				return nil, status.Error(codes.DataLoss, "invalid service or sandbox name")
 			}
-			host, err := gatewayHost(item.GatewayUrl, domain)
+			host, err := gatewayHost(item.GatewayUrl, c.domain)
 			if err != nil {
 				return nil, err
 			}
-			key := endpoint{workspace, ep.Sandbox, ep.Name}
 			if _, duplicate := found[key]; duplicate {
 				return nil, errors.New("duplicate endpoint in paginated result")
 			}
@@ -245,7 +253,7 @@ func poll(ctx context.Context, c config, workspace string, updates chan<- result
 			if c.mode == "supervisor" {
 				services, err = getSnapshot(request, pb.NewServiceDiscoveryClient(conn), workspace, c, slots)
 			} else {
-				services, err = collect(request, pb.NewOpenShellClient(conn), workspace, c.domain, c.tokenFile, c.maxRoutes)
+				services, err = collect(request, pb.NewOpenShellClient(conn), workspace, c)
 			}
 			cancel()
 		}

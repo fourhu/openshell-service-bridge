@@ -1,6 +1,6 @@
 # OpenShell Service Bridge
 
-OpenShell Service Bridge gives each tenant one HTTPS hostname for all services published with `openshell service expose`. It uses OpenShell's service hostname label as the first URL path segment. You can add a service without adding a public DNS record or issuing a new public certificate.
+By default, OpenShell Service Bridge gives each tenant one HTTPS hostname for all services published with `openshell service expose`. It uses OpenShell's service hostname label as the first URL path segment. You can add a service without adding a public DNS record or issuing a new public certificate.
 
 The bridge targets **OpenShell v0.1.11** on Kubernetes. Choose one upstream per deployment. Both modes use the same image and public path format.
 
@@ -10,6 +10,8 @@ The bridge targets **OpenShell v0.1.11** on Kubernetes. Choose one upstream per 
 | `supervisor` | Envoy → Supervisor app listener | `WatchServiceRoutes` or `GetServiceRouteSnapshot` |
 
 Use Gateway mode with an existing Gateway ingress. Choose Supervisor mode to keep application traffic off the Gateway or reach HTTP/2 backends. The bridge never switches modes automatically.
+
+For the optional HolmesGPT Operator endpoint, use a [dedicated checks release](#dedicated-checks-release). The Web examples below use the default `checks.enabled: false`.
 
 ## Publish a service
 
@@ -169,6 +171,58 @@ In another terminal, request the published service. This example assumes the cli
 curl --resolve apps.example.com:18443:127.0.0.1 https://apps.example.com:18443/dev--sandbox1--web/
 ```
 
+## Dedicated checks release
+
+Use a **separate Helm release**, namespace, internal Service FQDN, PKI and discovery identity. Never upgrade a shared Web release into this mode. The [example values](examples/checks/values.yaml) use release `checks-bridge` in `sre-bridge`, Operator namespace `sre-checks`, and one OpenShell workspace `sre`. Keep this workspace out of every Web release and its discovery grants. Verify old cached routes have disappeared.
+
+### Trust and deployment
+
+1. Restrict creation, replacement, service exposure and tool uploads for every approved sandbox to audited platform publishers. Discovery provides no proof of publisher ownership. **Leave the example blocked** until this control is verified. `checks.publisherVerified` records an administrator's assertion, with no live check against the publisher. Restrict edits to Helm values, ConfigMaps, Secrets, labels and Pods. Prevent injection, exec, debugging and port forwarding by untrusted users.
+2. Provision the following Secrets. Use two independent, dedicated CA chains for Operator-to-Bridge mTLS. The Gateway discovery and relay identities must also be separate. Use the [upstream configuration](#1-configure-the-openshell-upstream) and limit discovery to the single selected workspace.
+
+| Namespace | Secret and keys | Consumer and purpose |
+|---|---|---|
+| sre-checks | `operator-client` with `tls.crt`, `tls.key` | TLS sidecar only. Require clientAuth with **one SAN total**, the URI `spiffe://sre.internal/ns/sre-checks/sa/holmes-operator` |
+| sre-checks | `bridge-ca` with `ca.crt` | Sidecar verifies the Bridge server chain and DNS SAN |
+| sre-checks | `checks-auth` with `api-key` | Operator only. Provision matching authentication at each Server separately |
+| sre-bridge | `checks-tls` with `tls.crt`, `tls.key` | route-sync serves serverAuth with the exact DNS SAN `checks-bridge.sre-bridge.svc.cluster.local` |
+| sre-bridge | `operator-ca` with `ca.crt` | route-sync verifies Operator clients |
+| sre-bridge | `gateway-ca`, `discovery-client`, `gateway-relay` | As in the credential table above. Only route-sync gets the discovery key. Only Envoy gets the mandatory Gateway relay key in Gateway mode |
+
+3. Build this revision with a unique image tag, make it available on the nodes, and set `image` accordingly. Review [ingress.yaml](examples/checks/ingress.yaml) and apply it before opening the Service. It admits TCP 8443 only from selected Operator Pods if the CNI enforces it and no other policy adds access. Restrict egress to DNS and necessary API, discovery and data endpoints. Block direct Gateway, Supervisor, application and tunnel access independently. The chart creates no cluster-wide controls.
+4. Copy the values to a private deployment file, adjust endpoints, names and approved templates, and set `checks.publisherVerified: true` only after step 1. In Supervisor mode set `routing.mode: supervisor`, `supervisor.serviceDomain` and `supervisor.caSecret`. The Gateway still supplies discovery. Supervisor uses TLS with service SNI and DNS verification and receives no Gateway relay certificate. Restrict the listener to the Bridge at the network layer.
+
+```sh
+helm template checks-bridge ./charts/openshell-service-bridge -n sre-bridge -f approved-checks.yaml
+helm install checks-bridge ./charts/openshell-service-bridge -n sre-bridge -f approved-checks.yaml
+kubectl -n sre-bridge rollout status deployment/checks-bridge
+kubectl -n sre-checks create configmap operator-tls --from-file=envoy.yaml=examples/checks/operator-envoy.yaml
+```
+
+5. Merge [operator-pod.yaml](examples/checks/operator-pod.yaml) into the reviewed HolmesGPT 0.50.0 Operator Pod template. Preserve the controller command, required RBAC, CRDs and service account projection. Replace existing API variables and keep application authentication enabled. The [sidecar](examples/checks/operator-envoy.yaml) listens only on `127.0.0.1:18081`, uses the fixed Service address and SNI, and shares no key with the controller. Keep the host and namespace consistent in all files. The whole Operator Pod is trusted. Enforce cluster-wide admission for CR writers, allowed templates, targets, and scheduled child ownership including parent UID. The shared Operator certificate cannot establish those identities.
+6. Test denials first, then submit a single approved check. Verify each replica's RDS/CDS version, the upstream Host, application authentication and target-specific results before enabling schedules. For removal, pause scheduling and new submissions, drain active work, withdraw the publication and verify rejection on every replica. Block ingress first for emergency revocation. Roll all affected Pods on TLS or policy changes, using overlapping CA bundles during rotation. Secret updates alone do not terminate established sessions.
+
+### Request and routing contract
+
+The Operator sends HTTP/1.1 to `http://127.0.0.1:18081/api/checks/execute`. The sidecar sets the exact Bridge Host and connects over mTLS to ClusterIP 443 → 8443. Only `POST` with the literal path, `Content-Type: application/json`, a positive Content-Length and at most 65,536 bytes is accepted. Query strings, path variants, upgrades, encoded or chunked bodies and ambiguous control headers are rejected. Example body for the supplied scheduled template follows.
+
+```json
+{
+  "name": "sre-checks/cluster-d--daily-health-20261229-020000-a1b2c3",
+  "namespace": "sre-checks",
+  "query": "Check payments availability over the last hour. Report missing evidence.",
+  "timeout": 180,
+  "mode": "monitor",
+  "destinations": []
+}
+```
+
+- The JSON object must have these exact, unique fields. A template with `model` also requires the matching string. The namespace must match both the name and policy. The full CR label is limited to 63 characters. Sandbox and task are lowercase DNS labels separated by a single `--`. The sandbox is the actual discovery name. `checks.targets.<sandbox>.<task>` pins the query and optional model. `scheduled: false` accepts the exact task, e.g. `cluster-d--smoke`. `scheduled: true` requires the UTC date/time and six lowercase hex digits shown above. Syntax checking establishes neither freshness nor parentage. Only monitor mode, empty destinations and integer timeouts from 1 through 180 seconds are allowed.
+- In this mode **route-sync terminates mTLS** and verifies the exact SNI, CA, clientAuth and complete SAN extension before HTTP. It checks the body and live discovery view before constructing a fresh request over a Pod-private Unix socket. The original body, JSON type and optional `X-API-Key` pass through. Callers cannot set the internal authority or inject forwarding, retry or authorization headers. Keep the application Key check at each Server. A shared Key increases exposure across targets. Never log bodies, keys or request headers.
+- For OpenShell 0.1.14 Gateway routing, enable both `enable_gateway_service_routing` and `enable_gateway_service_auth` in `[openshell.gateway]` and grant the relay identity workspace access. [Gateway application authentication](https://github.com/ai-openshell/openshell/blob/v0.1.14/docs/how-it-works/gateways/authentication.mdx#sandbox-service-requests) requires a matching Origin for mTLS POST requests. After authorization, route-sync sets `Origin: https://<discovered hostname>` to match the rewritten Host. The internal transport port is separate. Caller-supplied Origin is discarded. Supervisor checks receive no Origin.
+- Envoy has no external application listener in this mode. Its first route lookup uses a private authority derived from workspace, sandbox, named service, discovered hostname and upstream cluster identity. Only approved endpoints enter RDS and Supervisor CDS. Envoy preserves the path, sets Host to the discovered hostname (including hashed labels), and retains the selected upstream TLS mode. Empty sets, withdrawn leases, conflicting publications, unknown targets and stale configurations have no Web or default fallback. A duplicate endpoint withdraws the checks workspace immediately. Requests already admitted may finish.
+- TLS failures stop the handshake. HTTP validation failures return 4xx, missing live discovery can return 503, and upstream redirects are blocked with 502. Allow 210 seconds for the Envoy route, 240 for the sidecar and 300 for the Operator client. The proxies configure no retries. Operator retries may repeat work. Deduplication, per-user authorization, rate limits and proof of network isolation remain external responsibilities.
+
 ## Access control
 
 OpenShell checks the publisher's identity when they expose a service. A browser visiting the resulting URL makes a separate application request. The bridge leaves user login and workspace access checks to the application or an existing access proxy. [OpenShell application authentication](https://github.com/ai-openshell/openshell/blob/v0.1.11/docs/how-it-works/sandboxes/overview.mdx#L692-L703)
@@ -196,7 +250,7 @@ Download and extract the workflow artifact within seven days. Load the archive f
 
 ### Local builds
 
-Install Go 1.26.12 or later, Helm 3, Make, and Docker with BuildKit. The integration test also needs a local `envoy` executable and free ports 8081, 8443, and 9901.
+Install Go 1.26.12 or later, Helm 3, Make, and Docker with BuildKit. The integration test also needs a local `envoy` executable and free ports 8081, 8443, 9901 and 18081.
 
 ```sh
 make test
@@ -204,7 +258,7 @@ make integration
 make image IMAGE=openshell-service-bridge:0.2.0
 ```
 
-The integration test uses the Helm bootstrap, a real Envoy process, and mock TLS Gateway and Supervisor listeners on loopback. It exercises pagination, watch reconnects, snapshots, lease expiry, endpoint replacement, TLS, HTTP/1.1, HTTP/2, readiness and route withdrawal.
+The integration test uses the Helm bootstrap, a real Envoy process, and mock TLS Gateway and Supervisor listeners on loopback. It exercises pagination, watch reconnects, snapshots, lease expiry, endpoint replacement, TLS, HTTP/1.1, HTTP/2, readiness and route withdrawal. The checks tests also run the Operator sidecar with ephemeral certificates, synthetic Operator payloads and two targets in Gateway and Supervisor snapshot modes. They exercise mTLS denials, hashed hosts, task policy, response handling, conflicts and removal. They do not run Kubernetes or the Operator controller.
 
 Run `make binaries` before invoking `docker build` directly. It cross-compiles static Linux binaries for amd64 and arm64. BuildKit selects the binary using `TARGETARCH`. To deploy a local build, push it to a registry the cluster can reach or preload it on the nodes, then set the chart's `image` value to the full image reference.
 

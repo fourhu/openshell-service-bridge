@@ -1,0 +1,38 @@
+# Merge into the upstream Operator Pod template, preserving required fields.
+metadata:
+  labels: {app: holmes-checks-operator}
+spec:
+  serviceAccountName: holmes-operator
+  automountServiceAccountToken: false
+  containers:
+    - name: operator
+      env:
+        - {name: HOLMES_API_URL, value: "http://127.0.0.1:18081"}
+        - name: HOLMES_API_KEY
+          valueFrom:
+            secretKeyRef: {name: checks-auth, key: api-key}
+      volumeMounts:
+        - {name: controller-api, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+    - name: tls
+      image: envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb
+      command: ["/usr/local/bin/envoy"]
+      args: ["--disable-hot-restart", "-c", "/etc/proxy/envoy.yaml"]
+      volumeMounts:
+        - {name: client, mountPath: /etc/client, readOnly: true}
+        - {name: server-ca, mountPath: /etc/bridge-ca, readOnly: true}
+        - {name: proxy, mountPath: /etc/proxy, readOnly: true}
+  volumes:
+    - name: controller-api
+      projected:
+        sources:
+          - serviceAccountToken: {path: token, expirationSeconds: 3600}
+          - configMap:
+              name: kube-root-ca.crt
+              items: [{key: ca.crt, path: ca.crt}]
+          - downwardAPI:
+              items:
+                - path: namespace
+                  fieldRef: {fieldPath: metadata.namespace}
+    - {name: client, secret: {secretName: operator-client}}
+    - {name: server-ca, secret: {secretName: bridge-ca}}
+    - {name: proxy, configMap: {name: operator-tls}}

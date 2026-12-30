@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 )
 
 type config struct {
+	checks                                        *checksPolicy
 	mode, supervisorDiscovery, supervisorCA       string
 	gateway, serverName, ca, cert, key, tokenFile string
 	publicHost, domain, output                    string
@@ -46,12 +48,33 @@ func options() (config, error) {
 	flag.DurationVar(&c.timeout, "timeout", 8*time.Second, "deadline for one workspace including pagination")
 	flag.DurationVar(&c.maxStale, "max-stale", 2*time.Minute, "expire unavailable workspace routes after this duration")
 	flag.IntVar(&c.maxRoutes, "max-routes", 4096, "combined service limit across all workspaces")
+	policy := flag.String("checks-policy", "", "enable dedicated checks ingress with this policy file")
 	flag.Parse()
+	if *policy != "" {
+		data, err := os.ReadFile(*policy)
+		if err != nil {
+			return c, err
+		}
+		c.checks = new(checksPolicy)
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if !json.Valid(data) || decoder.Decode(c.checks) != nil {
+			return c, errors.New("invalid checks policy")
+		}
+	}
 	c.workspaces = strings.Split(*workspaces, ",")
 	return c, c.validate()
 }
 
 func (c config) validate() error {
+	if c.checks != nil {
+		if len(c.workspaces) != 1 {
+			return errors.New("checks requires one workspace")
+		}
+		if err := c.checks.validate(); err != nil {
+			return err
+		}
+	}
 	switch c.mode {
 	case "gateway":
 	case "supervisor":
@@ -174,18 +197,49 @@ func startDiscovery(ctx context.Context, c config, updates chan<- result) {
 }
 
 func reconcile(ctx context.Context, c config, updates <-chan result) error {
+	var handler *checksHandler
+	failures := make(chan error, 2)
+	if c.checks != nil {
+		tc, err := checksTLS(c.publicHost, c.checks.ClientURI, "/etc/apps/tls.crt", "/etc/apps/tls.key", "/etc/visitors/ca.crt")
+		if err != nil {
+			return err
+		}
+		handler = newChecksHandler(c, "/checks/envoy.sock")
+		ingress := handler.server(tc)
+		go func() { failures <- ingress.ListenAndServeTLS("", "") }()
+		defer handler.proxy.CloseIdleConnections()
+		defer ingress.Close()
+	}
+	return publishRoutes(ctx, c, updates, handler, failures)
+}
+
+func publishRoutes(ctx context.Context, c config, updates <-chan result, handler *checksHandler, failures chan error) error {
 	var ready readiness
 	server := &http.Server{Addr: ":8081", Handler: &ready, ReadHeaderTimeout: 3 * time.Second}
-	failures := make(chan error, 1)
 	go func() { failures <- server.ListenAndServe() }()
 	defer server.Close()
 
 	states := registry{}
 	var lastVersion, lastCDS string
+	build := snapshot
+	if handler != nil {
+		build = checksSnapshot
+	}
 
 	// Overwrite emptyDir state left by a previous container before serving traffic.
 	for {
 		services, next := states.current(time.Now())
+		if handler != nil {
+			ws := c.workspaces[0]
+			for key := range services {
+				if key.workspace != ws || key.service != c.checks.Service || c.checks.Targets[key.sandbox] == nil {
+					delete(services, key)
+				}
+			}
+			// Publish a fresh immutable map before writing files. Expiry is also
+			// checked on every request, independently of Envoy's asynchronous reload.
+			handler.current.Store(&checksView{services, states[ws].expires})
+		}
 		var expected expectedConfig
 		if c.mode == "supervisor" {
 			cds, version, clusters, err := clusterSnapshot(services, c.supervisorCA)
@@ -200,7 +254,7 @@ func reconcile(ctx context.Context, c config, updates <-chan result) error {
 			}
 			expected.clusters = clusters
 		}
-		data, version, err := snapshot(c.publicHost, services)
+		data, version, err := build(c.publicHost, services)
 		if err != nil {
 			return err
 		}

@@ -29,3 +29,13 @@ discovery:
   interval: 10s
   timeout: 8s
   maxStale: 2m
+
+# Dedicated release only. See examples/checks/values.yaml.
+checks:
+  enabled: false
+  # External release control must establish ownership of every allowed key.
+  publisherVerified: false
+  namespace: ""
+  service: ""
+  clientURI: ""
+  targets: {}

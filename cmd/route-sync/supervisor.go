@@ -24,6 +24,7 @@ func installed(view *pb.ServiceRouteSnapshot, workspace string, c config, now ti
 		return nil, status.Error(codes.DataLoss, "missing or oversized route snapshot")
 	}
 	found := make(routes, len(view.Routes))
+	seenKeys := map[endpoint]bool{}
 	for _, item := range view.Routes {
 		if item.GetWorkspace() != workspace || !label.MatchString(item.Sandbox) || (item.Name != "" && !label.MatchString(item.Name)) {
 			return nil, status.Error(codes.DataLoss, "invalid route identity")
@@ -37,11 +38,17 @@ func installed(view *pb.ServiceRouteSnapshot, workspace string, c config, now ti
 		if err != nil || addr.Zone() != "" || !addr.Unmap().IsGlobalUnicast() || port == 0 || port > 65535 {
 			return nil, status.Error(codes.DataLoss, "invalid Supervisor endpoint")
 		}
+		key := endpoint{workspace, item.Sandbox, item.Name}
+		if c.checks != nil {
+			if seenKeys[key] {
+				return nil, status.Error(codes.DataLoss, "duplicate checks endpoint")
+			}
+			seenKeys[key] = true
+		}
 		remaining := item.ExpiresAt.AsTime().Sub(now)
 		if remaining <= 0 {
 			continue
 		}
-		key := endpoint{workspace, item.Sandbox, item.Name}
 		if _, duplicate := found[key]; duplicate {
 			return nil, status.Error(codes.DataLoss, "duplicate installed route")
 		}

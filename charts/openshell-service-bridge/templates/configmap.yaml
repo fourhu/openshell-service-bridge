@@ -6,6 +6,9 @@ kind: ConfigMap
 metadata:
   name: {{ .Release.Name }}-envoy
 data:
+  {{- if .Values.checks.enabled }}
+  policy.json: {{ omit .Values.checks "enabled" | mustToJson | quote }}
+  {{- end }}
   envoy.yaml: |
     node: {id: bridge, cluster: service_bridge}
     admin:
@@ -19,6 +22,13 @@ data:
             max_active_downstream_connections: 1024
     static_resources:
       listeners:
+        {{- if .Values.checks.enabled }}
+        - name: checks
+          address:
+            pipe: {path: /checks/envoy.sock, mode: 384}
+          filter_chains:
+            - filters:
+        {{- else }}
         - name: apps
           address:
             socket_address: {address: 0.0.0.0, port_value: 8443}
@@ -40,9 +50,18 @@ data:
                       trusted_ca: {filename: /etc/visitors/ca.crt}
                     {{- end }}
               filters:
+        {{- end }}
                 - name: envoy.filters.network.http_connection_manager
                   typed_config:
                     "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    {{- if .Values.checks.enabled }}
+                    stat_prefix: checks
+                    stream_idle_timeout: 300s
+                    normalize_path: false
+                    path_with_escaped_slashes_action: REJECT_REQUEST
+                    rds:
+                      route_config_name: checks
+                    {{- else }}
                     stat_prefix: apps
                     stream_idle_timeout: 300s
                     normalize_path: true
@@ -51,6 +70,7 @@ data:
                     upgrade_configs: [{upgrade_type: websocket}]
                     rds:
                       route_config_name: sandbox_services
+                    {{- end }}
                       config_source:
                         resource_api_version: V3
                         path_config_source: {path: /routes/routes.json}

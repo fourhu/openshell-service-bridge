@@ -1,3 +1,4 @@
+{{- $checks := .Values.checks -}}
 {{- $g := .Values.gateway -}}
 {{- $d := .Values.discovery -}}
 {{- $s := .Values.supervisor -}}
@@ -10,6 +11,30 @@
 {{- end -}}
 {{- if not (or $d.clientSecret $d.tokenSecret) -}}
 {{- fail "discovery.clientSecret or discovery.tokenSecret required" -}}
+{{- end }}
+{{- if $checks.enabled }}
+{{- if or (not $checks.publisherVerified) (not $checks.targets) (not $checks.service) (not $checks.namespace) (not $checks.clientURI) (not .Values.visitorCASecret) (ne (len .Values.workspaces) 1) }}
+{{- fail "checks requires publisher verification, one workspace, operator CA and a complete policy" }}
+{{- end }}
+{{- if not (hasPrefix (printf "%s.%s.svc." .Release.Name .Release.Namespace) .Values.publicHost) }}
+{{- fail "checks publicHost must match this release's Service FQDN" }}
+{{- end }}
+{{- if not (contains (printf "/ns/%s/sa/" $checks.namespace) $checks.clientURI) }}
+{{- fail "operator URI must match checks.namespace" }}
+{{- end }}
+{{- if and (not $direct) (or (not $g.clientSecret) (eq $g.clientSecret $d.clientSecret)) }}
+{{- fail "checks gateway mode requires a separate gateway.clientSecret" }}
+{{- end }}
+{{- if or (eq .Values.tlsSecret $d.clientSecret) (eq .Values.tlsSecret $g.clientSecret) (eq .Values.visitorCASecret $g.caSecret) }}
+{{- fail "use dedicated checks TLS and client CA secrets" }}
+{{- end }}
+{{- range $alias, $tasks := $checks.targets }}
+{{- range $name, $task := $tasks }}
+{{- if or (regexMatch "-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$" $name) (gt (add (len $alias) 2 (len $name) (ternary 23 0 $task.scheduled)) 63) }}
+{{- fail "checks task name is reserved or too long" }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -46,6 +71,9 @@ spec:
             - {{ printf "--gateway=%s:%v" $g.host $g.port | quote }}
             - {{ printf "--server-name=%s" $g.serverName | quote }}
             - {{ printf "--public-host=%s" .Values.publicHost | quote }}
+            {{- if $checks.enabled }}
+            - --checks-policy=/etc/bridge/policy.json
+            {{- end }}
             - --routing-mode={{ .Values.routing.mode }}
             {{- if $direct }}
             - {{ printf "--service-domain=%s" $s.serviceDomain | quote }}
@@ -66,12 +94,22 @@ spec:
             {{- if $d.tokenSecret }}
             - --token-file=/etc/token/token
             {{- end }}
+          {{- if $checks.enabled }}
+          ports:
+            - {name: https, containerPort: 8443}
+          {{- end }}
           readinessProbe:
             httpGet: {port: 8081, path: /ready}
             periodSeconds: 3
             timeoutSeconds: 2
           volumeMounts:
             - {name: routes, mountPath: /routes}
+            {{- if $checks.enabled }}
+            - {name: bootstrap, mountPath: /etc/bridge, readOnly: true}
+            - {name: checks, mountPath: /checks, readOnly: true}
+            - {name: apps, mountPath: /etc/apps, readOnly: true}
+            - {name: visitors, mountPath: /etc/visitors, readOnly: true}
+            {{- end }}
             - {name: gateway-ca, mountPath: /etc/gateway, readOnly: true}
             {{- if $d.clientSecret }}
             - {name: discovery-client, mountPath: /etc/discovery, readOnly: true}
@@ -90,15 +128,21 @@ spec:
               {{- end }}
               until test -s /routes/routes.json; do sleep 1; done
               exec /usr/local/bin/envoy --disable-hot-restart -c /etc/bridge/envoy.yaml
+          {{- if not $checks.enabled }}
           ports:
             - {name: https, containerPort: 8443}
           readinessProbe:
             tcpSocket: {port: https}
             periodSeconds: 3
+          {{- end }}
           volumeMounts:
             - {name: routes, mountPath: /routes, readOnly: true}
             - {name: bootstrap, mountPath: /etc/bridge, readOnly: true}
+            {{- if $checks.enabled }}
+            - {name: checks, mountPath: /checks}
+            {{- else }}
             - {name: apps, mountPath: /etc/apps, readOnly: true}
+            {{- end }}
             {{- if $direct }}
             - {name: supervisor-ca, mountPath: /etc/supervisor, readOnly: true}
             {{- else }}
@@ -107,10 +151,14 @@ spec:
             - {name: upstream, mountPath: /etc/upstream, readOnly: true}
             {{- end }}
             {{- end }}
-            {{- if .Values.visitorCASecret }}
+            {{- if and (not $checks.enabled) .Values.visitorCASecret }}
             - {name: visitors, mountPath: /etc/visitors, readOnly: true}
             {{- end }}
       volumes:
+        {{- if $checks.enabled }}
+        - name: checks
+          emptyDir: {}
+        {{- end }}
         - name: routes
           emptyDir: {}
         - name: bootstrap

@@ -1,0 +1,33 @@
+# Build this revision first. Use a dedicated release and image.
+image: openshell-service-bridge:checks-local
+publicHost: checks-bridge.sre-bridge.svc.cluster.local
+tlsSecret: checks-tls
+visitorCASecret: operator-ca
+workspaces: [sre]
+routing:
+  mode: gateway
+gateway:
+  host: openshell-gateway.openshell.svc.cluster.local
+  port: 8080
+  serverName: gateway.example.com
+  serviceDomain: apps.internal
+  caSecret: gateway-ca
+  clientSecret: gateway-relay
+discovery:
+  clientSecret: discovery-client
+checks:
+  enabled: true
+  # Set only after verifying control over publishing in sre.
+  publisherVerified: false
+  namespace: sre-checks
+  service: holmes
+  clientURI: spiffe://sre.internal/ns/sre-checks/sa/holmes-operator
+  targets:
+    cluster-d: &approved
+      smoke:
+        query: &query "Check payments availability over the last hour. Report missing evidence."
+        scheduled: false
+      daily-health:
+        query: *query
+        scheduled: true
+    cluster-e: *approved

@@ -50,7 +50,7 @@ func TestCollect(t *testing.T) {
 	direct.GatewayUrl = ""
 	named := service("web", "xyz234")
 	page := &pb.ListServicesResponse{Services: []*pb.ServiceEndpointResponse{named, direct}}
-	got, err := collect(t.Context(), pages{second: page}, "dev", "apps.internal", "", 4096)
+	got, err := collect(t.Context(), pages{second: page}, "dev", config{domain: "apps.internal", maxRoutes: 4096})
 	want := routes{{"dev", "demo", ""}: {host: "default.apps.internal"}, {"dev", "demo", "web"}: {host: "xyz234.apps.internal"}}
 	if err != nil || !maps.Equal(got, want) {
 		t.Fatalf("got %v: %v", got, err)
@@ -70,7 +70,7 @@ func TestRejectPartialResults(t *testing.T) {
 		"wrong domain":    {Services: []*pb.ServiceEndpointResponse{invalid}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, err := collect(t.Context(), pages{second: page}, "dev", "apps.internal", "", 4096)
+			got, err := collect(t.Context(), pages{second: page}, "dev", config{domain: "apps.internal", maxRoutes: 4096})
 			if err == nil || got != nil {
 				t.Fatalf("accepted incomplete result: %v", got)
 			}
@@ -215,5 +215,27 @@ func TestProjectedIdentityGeneration(t *testing.T) {
 	c, k, err = identityPaths(cert, key)
 	if err != nil || filepath.Dir(c) != filepath.Join(dir, "second") || filepath.Dir(k) != filepath.Dir(c) {
 		t.Fatalf("renewal missed: %s %s %v", c, k, err)
+	}
+}
+
+func TestChecksConflictBeforeFiltering(t *testing.T) {
+	now := time.Now()
+	for _, checks := range []*checksPolicy{nil, fixturePolicy()} {
+		cfg := config{domain: "apps.internal", maxRoutes: 10, checks: checks}
+		hidden := service("", "hidden")
+		hidden.GatewayUrl = ""
+		_, err := collect(t.Context(), pages{second: &pb.ListServicesResponse{Services: []*pb.ServiceEndpointResponse{hidden}}}, "dev", cfg)
+		want := codes.OK
+		if checks != nil {
+			want = codes.DataLoss
+		}
+		if status.Code(err) != want {
+			t.Errorf("gateway conflict got %v want %v", err, want)
+		}
+		view := &pb.ServiceRouteSnapshot{Revision: "1", Routes: []*pb.DiscoveredServiceRoute{installation("holmes", now), installation("holmes", now.Add(time.Minute))}}
+		_, err = installed(view, "dev", cfg, now)
+		if status.Code(err) != want {
+			t.Errorf("supervisor conflict got %v want %v", err, want)
+		}
 	}
 }

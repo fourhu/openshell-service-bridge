@@ -1,0 +1,67 @@
+static_resources:
+  listeners:
+    - name: loopback
+      address:
+        socket_address: {address: 127.0.0.1, port_value: 18081}
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: checks
+                normalize_path: false
+                path_with_escaped_slashes_action: REJECT_REQUEST
+                stream_idle_timeout: 300s
+                route_config:
+                  name: fixed_bridge
+                  virtual_hosts:
+                    - name: bridge
+                      domains: ["127.0.0.1:18081"]
+                      routes:
+                        - match:
+                            path: /api/checks/execute
+                            headers:
+                              - {name: ":method", string_match: {exact: POST}}
+                              - {name: ":path", string_match: {exact: /api/checks/execute}}
+                          request_headers_to_remove:
+                            - x-envoy-retry-on
+                            - x-envoy-retry-grpc-on
+                            - x-envoy-max-retries
+                            - x-envoy-upstream-rq-timeout-ms
+                            - x-envoy-upstream-rq-per-try-timeout-ms
+                            - x-envoy-hedge-on-per-try-timeout
+                          route:
+                            cluster: checks_bridge
+                            timeout: 240s
+                            host_rewrite_literal: checks-bridge.sre-bridge.svc.cluster.local
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: checks_bridge
+      type: STRICT_DNS
+      connect_timeout: 5s
+      load_assignment:
+        cluster_name: checks_bridge
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: checks-bridge.sre-bridge.svc.cluster.local
+                      port_value: 443
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          sni: checks-bridge.sre-bridge.svc.cluster.local
+          common_tls_context:
+            tls_certificates:
+              - certificate_chain: {filename: /etc/client/tls.crt}
+                private_key: {filename: /etc/client/tls.key}
+            validation_context:
+              trusted_ca: {filename: /etc/bridge-ca/ca.crt}
+              match_typed_subject_alt_names:
+                - san_type: DNS
+                  matcher: {exact: checks-bridge.sre-bridge.svc.cluster.local}

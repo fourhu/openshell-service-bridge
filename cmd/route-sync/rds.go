@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -30,6 +31,32 @@ func sorted(services routes) []route {
 	return slices.SortedFunc(maps.Values(services), func(a, b route) int { return strings.Compare(a.host, b.host) })
 }
 
+// Bind the private authority to the discovered endpoint AND upstream. A stale
+// RDS file cannot match a different installation while an update is loading.
+func checksAuthority(k endpoint, r route) string {
+	identity := strings.Join([]string{k.workspace, k.sandbox, k.service, r.host, r.cluster()}, "\x00")
+	return fmt.Sprintf("%x.checks", sha256.Sum256([]byte(identity)))
+}
+
+func checksSnapshot(_ string, services routes) ([]byte, string, error) {
+	keys := slices.SortedFunc(maps.Keys(services), func(a, b endpoint) int {
+		return cmp.Or(strings.Compare(a.workspace, b.workspace), strings.Compare(a.sandbox, b.sandbox), strings.Compare(a.service, b.service))
+	})
+	hosts := make([]object, 0, len(keys))
+	for _, k := range keys {
+		r := services[k]
+		authority := checksAuthority(k, r)
+		hosts = append(hosts, object{"name": authority, "domains": []string{authority}, "routes": []object{{
+			"match": object{"path": checksPath, "headers": []object{
+				{"name": ":method", "string_match": object{"exact": "POST"}},
+				{"name": ":path", "string_match": object{"exact": checksPath}},
+			}},
+			"route": object{"cluster": r.cluster(), "host_rewrite_literal": r.host, "timeout": "210s"},
+		}}})
+	}
+	return routeResponse("checks", hosts)
+}
+
 func snapshot(publicHost string, services routes) ([]byte, string, error) {
 	rules := make([]object, 0, len(services)+1)
 	for _, target := range sorted(services) {
@@ -41,13 +68,17 @@ func snapshot(publicHost string, services routes) ([]byte, string, error) {
 		"match":           object{"prefix": "/"},
 		"direct_response": object{"status": 404},
 	})
+	return routeResponse("sandbox_services", []object{{"name": "apps", "domains": []string{publicHost}, "routes": rules}})
+}
+
+func routeResponse(name string, hosts []object) ([]byte, string, error) {
 	resource := object{
 		"@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
-		"name":  "sandbox_services",
+		"name":  name,
 		// CDS and RDS files can load in either order. A missing immutable
 		// cluster fails closed until Envoy activates it.
 		"validate_clusters": false,
-		"virtual_hosts":     []object{{"name": "apps", "domains": []string{publicHost}, "routes": rules}},
+		"virtual_hosts":     hosts,
 	}
 	return response([]object{resource})
 }
